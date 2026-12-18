@@ -308,11 +308,22 @@ export function feeSchedule(v, legacyNote) {
 }
 export const feeIsEmpty = (f) => !f || (!f.hourly.length && !f.flat.length && !f.privileges.length && !f.note);
 export const hourlyEquivalent = (r) => r.unitMinutes > 0 ? r.price * 60 / r.unitMinutes : r.price;
+
+// Every-day rates may also cover PH. Prefer the most specific applicable
+// holiday rule so an all-days rate does not hide a dedicated holiday tariff.
+function holidayRate(rates) {
+  let chosen = null;
+  for (const rate of rates) {
+    if (rate.window.weekdays.includes("PH") &&
+        (!chosen || rate.window.weekdays.length < chosen.window.weekdays.length)) chosen = rate;
+  }
+  return chosen;
+}
+
 export function hourlyRateAt(fee, ms, isPH = false) {
   if (!fee || !fee.hourly.length) return null;
-  // On a public holiday a rate that names PH beats the weekday rate for the same day.
-  const now = (isPH && fee.hourly.find(r => r.window.weekdays.includes("PH") && windowContains(r.window, ms, true)))
-    || fee.hourly.find(r => windowContains(r.window, ms, isPH)); if (now) return now;
+  const applicable = fee.hourly.filter(r => windowContains(r.window, ms, isPH));
+  const now = (isPH && holidayRate(applicable)) || applicable[0]; if (now) return now;
   const wd = WD[hkClock(ms).weekday];
   return fee.hourly.find(r => r.window.weekdays.includes(wd)) || fee.hourly[0];
 }
@@ -491,9 +502,16 @@ export function tariffOf(cp) {
 }
 function buildTariff(cp) {
   const fee = cp.fees?.privateCar; if (!fee) return null;
-  if (cp.sources?.includes("transportDepartmentMeters") && fee.hourly.length) {   // meters: 15-minute units, free outside their hours, with a longest stay
+  if (cp.sources?.includes("transportDepartmentMeters") && fee.hourly.length) {
     const m = /max stay (\d+(?:\.\d+)?)\s*(h|min)/i.exec(fee.hourly[0].remark || "");
-    return { rules: fee.hourly.map(h => ({ window: h.window, unit: 15, price: h.price / 4, from: 0, to: null })), flats: [], freeOutside: true, maxStay: m ? +m[1] * (m[2].toLowerCase() === "h" ? 60 : 1) : null, estimate: false };
+    // Bundled and previously cached zones predate explicit PH exclusions.
+    const separatePH = fee.hourly.some(h => h.window.weekdays.includes("PH")) || fee.note?.includes("free Sun & PH");
+    const unit = fee.meterUnitMinutes ?? 15; // older bundled zones use quarter-hour units
+    const rules = fee.hourly.map(h => ({
+      window: separatePH && !h.window.weekdays.includes("PH") ? { ...h.window, excludesPH: true } : h.window,
+      unit, price: h.price * unit / 60, from: 0, to: null,
+    }));
+    return { rules, flats: [], freeOutside: true, maxStay: m ? +m[1] * (m[2].toLowerCase() === "h" ? 60 : 1) : null, estimate: false };
   }
   const exact = fee.hourly.filter(h => !h.isEstimate);
   if (exact.length || fee.flat.some(f => f.kind !== "monthly")) {
@@ -511,7 +529,7 @@ function buildTariff(cp) {
 }
 function ruleAt(rules, ms, isPH, parked) {
   const ok = rules.filter(r => parked >= r.from && (r.to == null || parked < r.to) && windowContains(r.window, ms, isPH));
-  return (isPH && ok.find(r => r.window.weekdays.includes("PH"))) || ok[0] || null;
+  return (isPH && holidayRate(ok)) || ok[0] || null;
 }
 // The minutes left in a flat's window from `ms`, or null when it isn't on then.
 function flatRoom(f, ms, isPH) {
@@ -523,30 +541,98 @@ function flatRoom(f, ms, isPH) {
   return w.start < e ? e - m0 : m0 >= w.start ? 1440 - m0 + e : e - m0;
 }
 export function stayCost(cp, startMs, minutes, holidays) {
-  const t = tariffOf(cp); if (!t || !(minutes > 0)) return null;
+  return priceStay(cp, startMs, minutes, holidays, false);
+}
+
+/** Bill for an active private-car session. At a boundary the next unit has
+ * started. A fixed stay ending exactly there still pays only the earlier unit. */
+export function parkingBill(cp, startedAt, now, holidays) {
+  // Ignore corrupt clocks and long-abandoned timers. Monthly rates aren't modelled.
+  if (!Number.isSafeInteger(startedAt) || !Number.isSafeInteger(now) || now < startedAt ||
+      now - startedAt > 31 * 86400e3 || !Number.isFinite(new Date(now + HK_OFFSET_MS).getTime())) return null;
+  // Include the current millisecond. A meter can start charging at 08:00:00
+  // even when parking started part-way through an earlier minute.
+  const minutes = (now - startedAt + 1) / 60e3;
+  return priceStay(cp, startedAt, minutes, holidays, true);
+}
+
+function meterForbidsSunday(cp) {
+  return cp.sources?.includes("transportDepartmentMeters") &&
+    cp.fees?.privateCar?.note?.includes("no parking Sun");
+}
+
+function priceStay(cp, startMs, minutes, holidays, running) {
+  const t = tariffOf(cp);
+  if (!t || !Number.isFinite(startMs) || !Number.isFinite(minutes) || minutes <= 0) return null;
+  if (t.freeOutside && cp.fees.privateCar.note === OP_TEXT("")) {
+    // Missing charging hours make the total unknown. Still respect the
+    // published limit when we cannot substantiate an exception to it.
+    return t.maxStay != null && minutes > t.maxStay
+      ? { total: null, estimate: true, flat: null, tooLong: true, maxStay: t.maxStay }
+      : null;
+  }
+  if (meterForbidsSunday(cp)) {
+    const weekday = hkClock(startMs).weekday;
+    const sunday = Date.parse(hkDate(startMs)) - HK_OFFSET_MS + ((7 - weekday) % 7) * 86400e3;
+    if (weekday === 0 || startMs + minutes * 60e3 > sunday) return null;
+  }
+  if (t.rules.some(r => !Number.isSafeInteger(r.unit) || r.unit <= 0 || !Number.isFinite(r.price) || r.price < 0)) return null;
   const ph = (ms) => isPublicHoliday(ms, holidays);
   let total = 0, parked = 0, charged = 0, estimate = t.estimate || t.rules.some(r => r.guessed), first = null;
+  let inFreePeriod = false;
   if (t.rules.length) {
     const perMin = (r) => r.price / r.unit;
-    while (parked < minutes) {
+    const endMs = startMs + minutes * 60e3;
+    while (startMs + parked * 60e3 < endMs) {
       const ms = startMs + parked * 60e3, hol = ph(ms);
       let r = ruleAt(t.rules, ms, hol, parked);
-      if (!r && t.freeOutside) { parked += 15; continue; }      // a meter outside its hours costs nothing
+      inFreePeriod = !r && t.freeOutside;
+      if (inFreePeriod) {
+        // Jump to the next possible opening or midnight, when day rules change.
+        const minute = hkClock(ms).minutes;
+        const next = t.rules.reduce((m, r) => r.window.start > minute ? Math.min(m, r.window.start) : m, 1440);
+        parked = ((Math.floor(ms / 60e3) + next - minute) * 60e3 - startMs) / 60e3;
+        continue;
+      }
+      if (!r && running) { total = Infinity; break; }   // Only a valid flat can cover a missing hourly rate.
       if (!r) { r = t.rules.reduce((a, b) => perMin(b) > perMin(a) ? b : a); estimate = true; }   // a gap in the rates: assume the dearest
       first = first || r; total += r.price; parked += r.unit; charged += r.unit;
     }
-    if (first?.minimum > charged) total += Math.ceil((first.minimum - charged) / first.unit) * first.price;
   } else total = Infinity;
   // A flat cheaper than the first hour at the hourly rate is a mislabelled rate ("day-park $2" for $2 per half hour at night), not a deal.
-  const firstHour = t.rules.length ? stayCostRules(t, startMs, 60, ph) : 0;
-  let best = total, flat = null;
-  for (const f of t.flats) {
-    const room = flatRoom(f, startMs, ph(startMs)); if (room == null || f.price < firstHour) continue;
-    const cost = f.kind === "daily" ? Math.ceil(minutes / 1440) * f.price : f.kind === "dayMax" ? calendarDays(startMs, minutes) * f.price : minutes <= room ? f.price : null;
-    if (cost != null && cost < best) { best = cost; flat = f.kind; }
+  const firstHour = t.rules.length && t.flats.length ? stayCostRules(t, startMs, 60, ph) : 0;
+  function quote(duration) {
+    let best = total, flat = null;
+    if (first?.minimum > charged) best += Math.ceil((first.minimum - charged) / first.unit) * first.price;
+    for (const f of t.flats) {
+      const room = flatRoom(f, startMs, ph(startMs)); if (room == null || f.price < firstHour) continue;
+      const cost = f.kind === "daily" ? Math.ceil(duration / 1440) * f.price : f.kind === "dayMax" ? calendarDays(startMs, duration) * f.price : duration <= room ? f.price : null;
+      if (cost != null && cost < best) { best = cost; flat = f.kind; }
+    }
+    if (!isFinite(best)) return null;
+    return { total: Math.round(best * 10) / 10, estimate, flat, tooLong: t.maxStay != null && charged > t.maxStay, maxStay: t.maxStay };
   }
-  if (!isFinite(best)) return null;
-  return { total: Math.round(best * 10) / 10, estimate, flat, tooLong: t.maxStay != null && charged > t.maxStay, maxStay: t.maxStay };
+  const current = quote(minutes);
+  if (!running || !current) return current;
+  const bill = { ...current, nextAt: null, nextTotal: null };
+  if (current.flat || current.tooLong || inFreePeriod || t.rules.some(r => r.guessed)) return bill;
+
+  // Reprice at the actual unit boundary. A minimum can cover several units,
+  // while a cap, a gap or the end of meter hours may eliminate the next charge.
+  const through = parked + 1440;   // Bound look-ahead even for a malformed minimum.
+  while (parked <= through) {
+    const ms = startMs + parked * 60e3;
+    const rule = ruleAt(t.rules, ms, ph(ms), parked);
+    if (!rule) break;
+    const belowMinimum = charged < first.minimum;
+    total += rule.price; charged += rule.unit;
+    const next = quote(parked + 1);
+    if (!next || next.tooLong) break;
+    if (next.total > current.total) return { ...bill, nextAt: ms, nextTotal: next.total };
+    if (!belowMinimum || next.flat || next.total < current.total) break;
+    parked += rule.unit;
+  }
+  return bill;
 }
 // A "day max" lasts until midnight, then starts again: one charge per calendar day touched.
 const calendarDays = (startMs, minutes) => Math.round((Date.parse(hkDate(startMs + minutes * 60e3 - 1)) - Date.parse(hkDate(startMs))) / 86400e3) + 1;
@@ -735,7 +821,7 @@ export function parseCSV(text) {
 const OP_WINDOWS = (code) => {
   const c = String(code || "").toUpperCase().replace(/^\d+/, "");
   const monSat = ["MON", "TUE", "WED", "THU", "FRI", "SAT"], monFri = ["MON", "TUE", "WED", "THU", "FRI"], sunPH = ["SUN", "PH"], daily = [...WD, "PH"];
-  const w = (d, s, e) => makeWindow(d, clockTime(s), clockTime(e));
+  const w = (d, s, e) => makeWindow(d, clockTime(s), clockTime(e), c !== "P" && !d.includes("PH"));
   switch (c) {
     case "A": return [w(monSat, "08:00", "24:00")];
     case "B": case "P": return [w(monSat, "08:00", "20:00")];
@@ -794,7 +880,7 @@ export function meterZones(csvText) {
     const fees = {};
     if (unit > 0 && pay > 0) {
       const remark = lpp > 0 ? (lpp >= 60 ? `Max stay ${lpp / 60} h · 最多可泊 ${lpp / 60} 小時` : `Max stay ${lpp} min · 最多可泊 ${lpp} 分鐘`) : null;
-      fees.privateCar = { hourly: OP_WINDOWS(col(r, "OperatingPeriod")).map(w => ({ window: w, price: pay * 60 / unit, unitMinutes: 60, minimumUnits: null, covered: null, remark, isEstimate: false })), flat: [], privileges: [], note: OP_TEXT(col(r, "OperatingPeriod")) };
+      fees.privateCar = { meterUnitMinutes: unit, hourly: OP_WINDOWS(col(r, "OperatingPeriod")).map(w => ({ window: w, price: pay * 60 / unit, unitMinutes: 60, minimumUnits: null, covered: null, remark, isEstimate: false })), flat: [], privileges: [], note: OP_TEXT(col(r, "OperatingPeriod")) };
     }
     zones.push({
       id: key, kind: inside ? "offStreet" : "onStreetMeter",
@@ -817,10 +903,12 @@ export function meterReadings(csvText, index, now) {
   const hi = rows.findIndex(r => r.includes("ParkingSpaceId"));
   if (hi < 0) return {};
   const H = Object.fromEntries(rows[hi].map((k, i) => [k.trim(), i]));
+  if (H.ParkingMeterStatus == null || H.OccupancyStatus == null) return {};
   const status = new Map();
   for (const r of rows.slice(hi + 1)) { if (r.length < 3) continue;
     const id = String(r[H.ParkingSpaceId] ?? "").trim(); if (!id) continue;
     status.set(id, { inService: String(r[H.ParkingMeterStatus] ?? "").trim().toUpperCase() === "N", vacant: String(r[H.OccupancyStatus] ?? "").trim().toUpperCase() === "V" }); }
+  if (!status.size) return {};
   const out = {};
   for (const [zone, bays] of Object.entries(index)) {
     let known = 0, free = 0;
@@ -907,8 +995,23 @@ export function applyDistrictFixes(list, doc) {
 
 export const providesLive = (s) => ["transportDepartmentOneStop", "transportDepartmentMeters", "kowloonEast", "operatorFeed"].includes(s);
 export const isInfoOnly = (cp) => !cp.sources.some(providesLive);
-export const hasEntrance = (cp) => !!cp.entrance || cp.kind === "onStreetMeter";
-export const navPoint = (cp) => cp.entrance ? { lat: cp.entrance.lat, lng: cp.entrance.lng } : { lat: cp.lat, lng: cp.lng };
+export function entranceConfidence(cp) {
+  if (cp.kind === "onStreetMeter") return "street";
+  if (cp.entrance?.verified) return "verified";
+  return cp.entrance ? "mapped" : "approximate";
+}
+
+export function usesEntrancePin(cp) {
+  const pin = cp.entrance;
+  return cp.kind !== "onStreetMeter" && !!pin &&
+    (pin.verified || (!cp.entranceGuide && (pin.candidateCount ?? 1) === 1));
+}
+
+export const hasEntrance = (cp) => usesEntrancePin(cp) || cp.kind === "onStreetMeter";
+export function navPoint(cp) {
+  const p = usesEntrancePin(cp) ? cp.entrance : cp;
+  return { lat: p.lat, lng: p.lng };
+}
 
 /** Drop static records within 80 m of, or sharing a name with, a live-feed record. */
 // "Car park", "停車場" and friends say nothing about which car park this is.
@@ -973,6 +1076,24 @@ export function dedupe(primary, extras, radius = 80, tightRadius = 25) {
 }
 
 export const curatedIds = (e) => [e?.carParkId, ...(e?.carParkIds || [])].filter(Boolean);
+
+function curatedEntranceGuide(entry) {
+  const street = lt(str(entry.entranceStreetEN), str(entry.entranceStreetTC));
+  const checkedOn = str(entry.entranceCheckedOn);
+  if (isEmptyLT(street) || !/^\d{4}-\d{2}-\d{2}$/.test(checkedOn ?? "")) return null;
+  const date = new Date(checkedOn);
+  if (!Number.isFinite(+date) || date.toISOString().slice(0, 10) !== checkedOn) return null;
+  let source;
+  try { source = new URL(entry.entranceSourceURL); } catch { return null; }
+  if (source.protocol !== "https:" || source.username || source.password) return null;
+  const clearance = entry.entranceClearanceMetres;
+  return {
+    street, checkedOn, sourceURL: source.href,
+    note: lt(str(entry.entranceNoteEN), str(entry.entranceNoteTC)),
+    clearance: Number.isFinite(clearance) && clearance > 0 ? clearance : null,
+  };
+}
+
 export function applyCurated(carparks, curatedDoc) {
   const entries = curatedDoc?.entries || []; if (!entries.length) return carparks;
   const byId = new Map(); for (const e of entries) for (const id of curatedIds(e)) byId.set(id, e);
@@ -991,7 +1112,8 @@ export function applyCurated(carparks, curatedDoc) {
     return null;
   };
   return carparks.map(cp => {
-    const e = byId.get(cp.id) || nameMatch(cp);
+    const identified = byId.get(cp.id) || cp.altIds?.map(id => byId.get(id)).find(Boolean);
+    const e = identified || nameMatch(cp);
     if (!e) return cp;
     const m = { ...cp, name: { ...cp.name }, fees: { ...cp.fees }, sources: [...cp.sources] };
     if (!m.name.tc && e.nameTC) m.name.tc = e.nameTC;
@@ -1005,7 +1127,19 @@ export function applyCurated(carparks, curatedDoc) {
     for (const n of notes) m.infoNote = m.infoNote ? lt([m.infoNote.en, n.en].filter(Boolean).join(" · "), [m.infoNote.tc, n.tc].filter(Boolean).join(" · ")) : n;
     if (!m.contact && e.phone) m.contact = e.phone;
     if (!m.website && e.website) m.website = safeURL(e.website);
-    if (e.entranceLatitude != null && e.entranceLongitude != null) m.entrance = { lat: e.entranceLatitude, lng: e.entranceLongitude, note: lt(e.entranceNoteEN, e.entranceNoteTC), source: "curated" };
+    if (cp.kind === "offStreet") {
+      const guide = identified ? curatedEntranceGuide(e) : null;
+      const point = { lat: e.entranceLatitude, lng: e.entranceLongitude };
+      if (guide) {
+        m.entranceGuide = guide;
+        if (guide.clearance != null && (m.height.metres == null || guide.clearance < m.height.metres)) {
+          m.height = { metres: guide.clearance, note: null };
+        }
+      }
+      if (inHK(point)) {
+        m.entrance = { ...point, note: lt(e.entranceNoteEN, e.entranceNoteTC), source: "curated", verified: !!guide };
+      }
+    }
     // Only claim the operator published these facts when the entry really did
     // supply them. Where the government feed already carries the fees, saying
     // "fees as published by X" would put the operator's name on someone else's
@@ -1026,12 +1160,17 @@ export function attachEntrances(carparks, entrancesDoc, radius = 80) {
   return carparks.map(cp => {
     if (cp.entrance || cp.kind !== "offStreet") return cp;
     const [cx, cy] = cell(cp.lat, cp.lng).split("_").map(Number);
-    let best = null, bestD = Infinity;
+    let best = null, bestD = Infinity, candidateCount = 0;
     for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++)
-      for (const e of grid.get(`${cx + dx}_${cy + dy}`) || []) { const d = distM(cp, e); if (d <= radius && d < bestD) { best = e; bestD = d; } }
+      for (const e of grid.get(`${cx + dx}_${cy + dy}`) || []) {
+        const d = distM(cp, e);
+        if (d > radius) continue;
+        candidateCount++;
+        if (d < bestD) { best = e; bestD = d; }
+      }
     if (!best) return cp;
     const note = [best.nameEN || best.nameTC, best.level ? `Level ${best.level}` : null].filter(Boolean).join(" · ");
-    return { ...cp, entrance: { lat: best.lat, lng: best.lng, note: note ? lt(note, note) : null, source: "openStreetMap" }, sources: cp.sources.includes("openStreetMap") ? cp.sources : [...cp.sources, "openStreetMap"] };
+    return { ...cp, entrance: { lat: best.lat, lng: best.lng, note: note ? lt(note, note) : null, source: "openStreetMap", candidateCount }, sources: cp.sources.includes("openStreetMap") ? cp.sources : [...cp.sources, "openStreetMap"] };
   });
 }
 
@@ -1088,6 +1227,7 @@ export const SORTS = ["bestMatch", "nearest", "mostSpaces", "lowestCost", "highe
 export const SORT_LABEL = { bestMatch: lt("Best match", "最合適"), nearest: lt("Nearest", "最近"), mostSpaces: lt("Most spaces", "最多車位"), lowestCost: lt("Lowest estimated cost", "最平"), highestClearance: lt("Highest clearance", "限高最寬鬆"), recentlyUpdated: lt("Recently updated", "最新更新") };
 
 export function isOpenAt(cp, ms, isPH = false) {
+  if (meterForbidsSunday(cp) && hkClock(ms).weekday === 0) return false;
   if (cp.openingStatus === "closed") return false;
   if (!cp.openingHours.length) return cp.openingStatus === "open" ? true : null;
   return cp.openingHours.some(w => windowContains(w, ms, isPH));
@@ -1104,6 +1244,35 @@ export function supportsClass(vehicle, rec) {
   return vehicle.type === "privateCar" ? true : null;
 }
 
+// The vacancy feed describes parking bays. It cannot tell whether a charger
+// is working or whether someone is using it.
+function hasEVParking(cp, type, reading, fresh) {
+  return cp.facilities.includes("evCharger") || cp.capacity?.[type]?.ev > 0 ||
+    (freshUsable(fresh) && reading?.evCount > 0);
+}
+
+export function evAvailability(cp, type, reading, now) {
+  const count = reading?.evCount, capacity = cp.capacity?.[type]?.ev;
+  const updatedAt = Number.isInteger(count) && count >= 0 && Number.isFinite(reading.updatedAt) ? reading.updatedAt : null;
+  const fresh = freshness(updatedAt, now);
+  if (!hasEVParking(cp, type, reading, fresh)) return null;
+  return {
+    chargerListed: cp.facilities.includes("evCharger"),
+    bays: Number.isInteger(capacity) && capacity >= 0 ? capacity : null,
+    free: freshUsable(fresh) ? count : null,
+    fresh, updatedAt,
+  };
+}
+
+export function evAgeText(ev, now, lang) {
+  if (ev.updatedAt == null) return "";
+  if (ev.fresh !== "live") return freshnessText(ev.fresh, ev.updatedAt, now, lang);
+  const minutes = Math.floor((now - ev.updatedAt) / 60e3);
+  return minutes < 1 ? pick(lang, "Just updated", "剛剛更新")
+    : pick(lang, `Updated ${minutes} min ago`, `${minutes} 分鐘前更新`);
+}
+export const CHARGER_STATUS_NOTE = lt("Charger operating status unavailable.", "未有充電器運作狀況資料。");
+
 export function evaluate(rec, ctx) {
   const cp = rec.cp, type = ctx.vehicle?.type || "privateCar";
   const reading = rec.vac?.[type] || null;
@@ -1112,8 +1281,8 @@ export function evaluate(rec, ctx) {
   const dist = ctx.origin ? distM(ctx.origin, navPoint(cp)) : null;
   const f = fit(ctx.vehicle, cp);
   const open = isOpenAt(cp, ctx.now, ctx.isPH);
-  const fee = cp.fees?.[type] || (type !== "privateCar" ? cp.fees?.privateCar : null);
-  const rate = hourlyRateAt(fee, ctx.now, ctx.isPH);
+  const vehicleRate = hourlyRateAt(cp.fees?.[type], ctx.now, ctx.isPH);
+  const rate = vehicleRate || (type !== "privateCar" ? hourlyRateAt(cp.fees?.privateCar, ctx.now, ctx.isPH) : null);
   const supports = ctx.vehicle ? supportsClass(ctx.vehicle, rec) : null;
   let score = 0, blocked = false; const reasons = [];
   if (lv === "available") { score += 40; reasons.push(["available", reading?.count]); }
@@ -1136,14 +1305,16 @@ export function evaluate(rec, ctx) {
   if (visits >= 3) { score += 8; reasons.push(["parkOften", visits]); }
   else if (visits >= 1) { score += 4; reasons.push(["parkedBefore", visits]); }
   if (ctx.vehicle) {
-    if (ctx.vehicle.needsEVCharging) { if (cp.facilities.includes("evCharger") || (reading?.evCount ?? 0) > 0) { score += 4; reasons.push(["evCharging"]); } else score -= 6; }
+    if (ctx.vehicle.needsEVCharging) { if (hasEVParking(cp, type, reading, fresh)) { score += 4; reasons.push(["evCharging"]); } else score -= 6; }
     if (cp.district && (ctx.vehicle.preferredDistricts || []).includes(cp.district)) { score += 2; reasons.push(["preferredDistrict"]); }
     if (ctx.vehicle.avoidNoLiveData && lv === "unknown") score -= 8;
     if (supports === false) { blocked = true; reasons.push(["classNotSupported"]); }
   }
   // The whole stay, when the screen asks for one (the Cheapest sort): undefined = not asked, null = no fees to go on.
   const stay = ctx.stayMinutes ? stayCost(cp, ctx.now, ctx.stayMinutes, ctx.holidays) : undefined;
-  return { rec, cp, id: cp.id, dist, reading, level: lv, fresh, fit: f, isOpen: open, estHourly: rate ? hourlyEquivalent(rate) : null, hourlyIsEstimate: !!rate?.isEstimate, stay, supports, score: blocked ? 0 : Math.max(0, score), reasons };
+  return { rec, cp, id: cp.id, dist, reading, level: lv, fresh, fit: f, isOpen: open, estHourly: rate ? hourlyEquivalent(rate) : null,
+    hasVehicleRate: !!vehicleRate, hourlyIsEstimate: !!rate?.isEstimate || (!!rate && !vehicleRate), stay, supports,
+    score: blocked ? 0 : Math.max(0, score), reasons };
 }
 
 export function reasonText(r, lang) {
@@ -1158,7 +1329,7 @@ export function reasonText(r, lang) {
     case "fits": return en ? "Height OK" : "高度合適"; case "tight": return en ? "Tight clearance" : "限高好貼"; case "tooTall": return en ? "Too tall" : "入唔到";
     case "heightUnknown": return en ? "Height not confirmed" : "限高未確認"; case "closed": return en ? "Closed now" : "而家閂咗"; case "open": return en ? "Open now" : "開放中";
     case "withinBudget": return en ? `~$${Math.round(v)}/hr` : `約 $${Math.round(v)}/小時`; case "overBudget": return en ? `$${Math.round(v)}/hr, over budget` : `$${Math.round(v)}/小時，超預算`;
-    case "evCharging": return en ? "EV charging" : "有充電"; case "preferredDistrict": return en ? "Preferred district" : "常去地區";
+    case "evCharging": return en ? "EV parking" : "電動車泊位"; case "preferredDistrict": return en ? "Preferred district" : "常去地區";
     case "classNotSupported": return en ? "No spaces for this vehicle type" : "冇呢類車位"; default: return "";
   }
 }
@@ -1195,9 +1366,9 @@ export function matchesFilter(f, r) {
   if (f.minimumSpaces != null && !(r.reading?.count != null && freshUsable(r.fresh) && r.reading.count >= f.minimumSpaces)) return false;
   if (f.minimumClearanceMetres != null) { if (cp.height.metres != null) { if (cp.height.metres < f.minimumClearanceMetres) return false; } else if (f.onlyConfirmedHeight) return false; }
   else if (f.onlyConfirmedHeight && cp.height.metres == null) return false;
-  if (f.evCharging && !(cp.facilities.includes("evCharger") || (r.reading?.evCount ?? 0) > 0 || (cp.capacity?.[f.vehicleType]?.ev ?? 0) > 0)) return false;
+  if (f.evCharging && !hasEVParking(cp, f.vehicleType, r.reading, r.fresh)) return false;
   if (f.motorcycleSpaces && !((cp.capacity?.motorCycle?.total ?? 0) > 0 || r.rec.vac?.motorCycle)) return false;
-  if (f.accessibleSpaces && !(cp.facilities.includes("disabilities") || (r.reading?.disabledCount ?? 0) > 0 || (cp.capacity?.[f.vehicleType]?.disabled ?? 0) > 0)) return false;
+  if (f.accessibleSpaces && !(cp.facilities.includes("disabilities") || cp.capacity?.[f.vehicleType]?.disabled > 0 || (freshUsable(r.fresh) && r.reading?.disabledCount > 0))) return false;
   if (f.openNow && r.isOpen === false) return false;
   if (f.maxHourlyRateHKD != null && r.estHourly != null && r.estHourly > f.maxHourlyRateHKD) return false;
   // Malls narrows the car parks, not the street: meters have their own tile, so
@@ -1213,6 +1384,30 @@ export function matchesFilter(f, r) {
   return true;
 }
 export const applyFilter = (f, ranked) => ranked.filter(r => matchesFilter(f, r));
+
+export function isParkingOption(r, filter) {
+  if (!(r.score > 0 && !r.stay?.tooLong && (r.level === "available" || r.level === "limited"))) return false;
+  if (!filter) return true;
+  if (!matchesFilter(filter, r)) return false;
+  if (filter.maxHourlyRateHKD != null && (r.estHourly == null || r.hasVehicleRate === false)) return false;
+  if (filter.openNow && r.isOpen !== true) return false;
+  if (filter.minimumClearanceMetres != null && r.cp.kind !== "onStreetMeter" && r.cp.height.metres == null) return false;
+  if ((filter.minDistanceMetres != null || filter.maxDistanceMetres != null) && r.dist == null) return false;
+  // A driver who needs charging requires a listed charger, even at a site
+  // reporting vacant EV bays. Browsing EV parking is intentionally broader.
+  if (filter.requiresListedCharger && !r.cp.facilities.includes("evCharger")) return false;
+  if (freshUsable(r.fresh) && (((filter.evCharging || filter.requiresListedCharger) && r.reading?.evCount === 0) ||
+      (filter.accessibleSpaces && r.reading?.disabledCount === 0))) return false;
+  return true;
+}
+
+export function parkingAlternatives(target, ranked, filter, limit = 2) {
+  const point = navPoint(target.cp);
+  return ranked
+    .filter(r => r.id !== target.id && isParkingOption(r, filter))
+    .sort((a, b) => distM(navPoint(a.cp), point) - distM(navPoint(b.cp), point))
+    .slice(0, limit);
+}
 
 // Places with spaces that the filters hide although they are much nearer than
 // anything with spaces on screen, and which filters hide them, so the Find
@@ -1254,7 +1449,7 @@ export function migrateFilter(f) { return f && f.minDistanceMetres != null ? { .
 export const CHIPS = [
   { id: "nearMe", label: lt("Near me", "附近"), icon: "◎" }, { id: "cheapest", label: lt("Cheapest", "最平"), icon: "$" },
   { id: "mostSpaces", label: lt("Most spaces", "最多位"), icon: "▦" }, { id: "streetMeters", label: lt("Meters", "咪錶"), short: lt("Meters", "咪錶"), icon: "P" },
-  { id: "evCharging", label: lt("EV charging", "充電"), short: lt("EV", "充電"), icon: "⚡" }, { id: "heightFits", label: lt("Height fits", "啱車高"), short: lt("Height OK", "啱車高"), icon: "↕" },
+  { id: "evCharging", label: lt("EV parking", "電動車泊位"), short: lt("EV", "電動車"), icon: "⚡" }, { id: "heightFits", label: lt("Height fits", "啱車高"), short: lt("Height OK", "啱車高"), icon: "↕" },
   { id: "openNow", label: lt("Open now", "開放中"), short: lt("Open now", "開放中"), icon: "◔" }, { id: "mallParking", label: lt("Mall parking", "商場"), short: lt("Malls", "商場"), icon: "🛍" },
 ];
 // The Find and Map screens show every option at once, no sideways scrolling:
@@ -1706,11 +1901,17 @@ function chatHours(r, lang) {
   const m = note.match(/(?:Hours|開放時間)[:：]\s*([^·]+)/); if (m) return "🕒 " + m[1].trim() + status;
   return en ? "🕒 Opening hours not published for this car park." + status : "🕒 呢個停車場未有公佈開放時間。" + status;
 }
-function chatEV(r, lang) {
-  const en = lang === "en", cp = r.cp, bays = cp.capacity?.privateCar?.ev, free = r.reading?.evCount;
-  if (cp.facilities.includes("evCharger") || bays > 0 || free > 0) {
-    const bits = []; if (bays > 0) bits.push(en ? `${bays} EV bays` : `${bays} 個充電位`); if (free != null) bits.push(en ? `${free} free now` : `而家 ${free} 個空置`);
-    return `⚡ ${en ? "EV charging: yes" : "有電動車充電"}${bits.length ? ` (${bits.join(", ")})` : ""}`;
+function chatEV(r, ctx, lang) {
+  const en = lang === "en", cp = r.cp, type = ctx.vehicle?.type || "privateCar";
+  const ev = evAvailability(cp, type, r.reading, ctx.now);
+  if (ev) {
+    const bits = [ev.chargerListed ? pick(lang, "Charger listed", "已列出充電設施") : pick(lang, "No charger listed", "未列出充電設施")];
+    if (ev.bays != null) bits.push(en ? `${ev.bays} EV bays listed` : `列有 ${ev.bays} 個電動車泊位`);
+    if (ev.free == null) bits.push(en ? "live availability unknown" : "未有即時空位資料");
+    else if (ev.fresh === "live") bits.push(en ? `${ev.free} free now` : `而家 ${ev.free} 個空置`);
+    else bits.push(en ? `${ev.free} free` : `${ev.free} 個空置`);
+    if (ev.updatedAt != null) bits.push(evAgeText(ev, ctx.now, lang));
+    return `⚡ ${bits.join(" · ")}\n${t(lang, CHARGER_STATUS_NOTE)}`;
   }
   return en ? `⚡ No EV charging listed${cp.sources.includes("openStreetMap") && isInfoOnly(cp) ? " (OpenStreetMap may simply not record it)" : ""}.` : `⚡ 未列出充電設施${cp.sources.includes("openStreetMap") && isInfoOnly(cp) ? "（OpenStreetMap 可能只係未記錄）" : ""}。`;
 }
@@ -1723,7 +1924,7 @@ export function chatFacts(ids, r, ctx, lang) {
   if (has("fee")) lines.push(...chatFee(r, ctx, lang));
   if (has("height")) lines.push(chatHeight(r, ctx, lang));
   if (has("hours")) lines.push(chatHours(r, lang));
-  if (has("ev")) lines.push(chatEV(r, lang));
+  if (has("ev")) lines.push(chatEV(r, ctx, lang));
   if (all && r.dist != null) lines.push(`➤ ${fmtDist(r.dist, lang)}${en ? " away (straight line)" : "（直線距離）"}`);
   return lines.filter(Boolean);
 }

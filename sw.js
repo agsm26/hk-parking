@@ -6,12 +6,15 @@
 // only, and the page itself keeps the last successful feed in IndexedDB with
 // its timestamp for offline display.
 //
-// Bump VERSION whenever any shell file changes; the old cache is dropped on
+// Bump VERSION whenever any shell file changes; our old cache is dropped on
 // activate and the page is told an update is ready.
-const VERSION = "2026-10-10a";
-const SHELL = `carpark-shell-${VERSION}`;
+const VERSION = "2026-12-18c";
+// Every cache this app has made starts with this, back to the first version
+// (5 Sep 2026). Keep it when renaming anything, or old caches are never cleaned.
+const CACHE_PREFIX = "carpark-shell-";
+const SHELL = `${CACHE_PREFIX}${VERSION}`;
 const SHELL_FILES = [
-  "./", "./index.html", "./app.js", "./core.js", "./manifest.json",
+  "./", "./index.html", "./app.js", "./core.js", "./trip.js", "./offers.js", "./forecast.js", "./stations.js", "./manifest.json",
   "./vendor/leaflet.js", "./vendor/leaflet.css",
   "./vendor/images/marker-icon.png", "./vendor/images/marker-icon-2x.png", "./vendor/images/marker-shadow.png",
   "./vendor/images/layers.png", "./vendor/images/layers-2x.png",
@@ -30,7 +33,11 @@ self.addEventListener("install", (e) => {
 
 self.addEventListener("activate", (e) => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (k !== SHELL) await caches.delete(k);
+    // Only our own old caches. Cache storage belongs to the whole origin, and
+    // agsm26.github.io also hosts GoHK (/gohk/, caches "gohk-…"): deleting every
+    // name but ours wiped GoHK's offline copy on each of our updates, so a rider
+    // with no signal opened it to a bare "Offline" page.
+    for (const k of await caches.keys()) if (k.startsWith(CACHE_PREFIX) && k !== SHELL) await caches.delete(k);
     await self.clients.claim();
   })());
 });

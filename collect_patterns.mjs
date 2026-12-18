@@ -1,85 +1,145 @@
-// Sample the live feeds once and fold the readings into one hourly bucket.
-//
-// Run by .github/workflows/patterns.yml twice an hour. It imports core.js, so the
-// ids it writes are exactly the ids the app uses — no second implementation to
-// drift. One run rewrites a single ~7 KB slice file, which is why the history
-// can live in the repository without it swelling.
-//
-//   node collect_patterns.mjs [--dry]
-//
+// node collect_patterns.mjs [--dry]
+// Scheduled twice an hour. Each site contributes at most one fresh observation
+// per Hong Kong date and hour. On the second run we fill gaps in the first.
+import { readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import * as C from "./core.js";
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { HISTORY, dayStatus, decodeDay, statusAt } from "./forecast.js";
 
-const DIR = "data/patterns", DRY = process.argv.includes("--dry");
-const now = Date.now(), slice = C.sliceFor(now);
-const readJSON = (p, fb) => { try { return JSON.parse(readFileSync(p, "utf8")); } catch { return fb; } };
+const DIR = "data/patterns";
+const dateOf = ms => new Date(ms).toISOString();
 
-async function get(url, asText = false, tries = 3) {
+async function get(url, asText = false) {
   for (let i = 1; ; i++) {
     try {
-      const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 90e3);
-      const r = await fetch(url, { signal: ctl.signal, headers: { "User-Agent": "carparkhk-patterns" } });
-      clearTimeout(t);
+      const r = await fetch(url, { signal: AbortSignal.timeout(90e3), redirect: "error", headers: { "User-Agent": "carparkhk-patterns" } });
       if (!r.ok) throw new Error("HTTP " + r.status);
-      return asText ? r.text() : r.json();
-    } catch (e) { if (i >= tries) throw e; await new Promise(r => setTimeout(r, 2000 * i)); }
+      if (asText) return { csv: await r.text(), modified: Date.parse(r.headers.get("last-modified")) };
+      return await r.json();
+    } catch (e) { if (i >= 3) throw e; await new Promise(r => setTimeout(r, 2000 * i)); }
   }
 }
 
-// ---- one sample of every place that publishes a private-car reading --------
-const sample = {};
-let carParks = 0, meters = 0;
-try {
-  const vac = await get("https://api.data.gov.hk/v1/carpark-info-vacancy?data=vacancy");
-  for (const [id, byType] of Object.entries(C.normalizeVacancy(vac.results || []))) {
-    const r = byType.privateCar; if (!r) continue;
-    if (r.kind === "count" && r.count != null) { sample[id] = { count: r.count, hasSpace: r.count > 0 }; carParks++; }
-    else if (r.kind === "indicator" && r.hasSpace != null) { sample[id] = { count: null, hasSpace: r.hasSpace }; carParks++; }
-  }
-} catch (e) { console.error("vacancy feed failed:", e.message); }
+const fresh = (at, now) => Number.isFinite(at) && at <= now && now - at <= C.FRESH.live && C.sliceFor(at) === C.sliceFor(now);
 
-try {
-  const zones = readJSON("data/meter_zones.json", null);
-  if (zones?.index) {
-    const csv = await get("https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv", true);
-    for (const [id, byType] of Object.entries(C.meterReadings(csv, zones.index, now))) {
+// A live card can show the known bays. For history, an absent or unreadable
+// sensor must not silently turn a partially observed section into a full one.
+function completeSections(csv, index) {
+  const rows = C.parseCSV(csv);
+  const header = rows.findIndex(r => r.includes("ParkingSpaceId"));
+  if (header < 0) return {};
+  const keys = rows[header].map(s => s.trim());
+  const id = keys.indexOf("ParkingSpaceId"), meter = keys.indexOf("ParkingMeterStatus"), occupancy = keys.indexOf("OccupancyStatus");
+  const known = new Map();
+  for (const row of rows.slice(header + 1)) {
+    const bay = row[id]?.trim(), state = row[meter]?.trim();
+    const valid = state === "NU" || (state === "N" && ["V", "O"].includes(row[occupancy]?.trim()));
+    if (bay) known.set(bay, valid && !known.has(bay));
+  }
+  return Object.fromEntries(Object.entries(index).filter(([, bays]) => bays.every(bay => known.get(bay))));
+}
+
+export function sampleFeeds(now, vacancy, meters, index) {
+  const samples = new Map();
+  const rows = Array.isArray(vacancy?.results) ? vacancy.results : [];
+  const safe = rows.filter(r => {
+    const id = String(r?.park_Id ?? r?.parkId ?? "").trim();
+    return /^[A-Za-z0-9_-]+$/.test(id) && !(id in Object.prototype);
+  });
+  for (const [id, byType] of Object.entries(C.normalizeVacancy(safe))) {
+    const r = byType.privateCar;
+    if (fresh(r?.updatedAt, now) && r.hasSpace != null) samples.set(id, r);
+  }
+  // A bay's OccupancyDateChanged is the last transition, not a timestamp
+  // for the CSV. A repeated download is not evidence of a new observation.
+  if (index && fresh(meters?.modified, now)) {
+    const complete = completeSections(meters.csv, index);
+    for (const [id, byType] of Object.entries(C.meterReadings(meters.csv, complete, meters.modified))) {
       const r = byType.privateCar;
-      if (r?.kind === "count" && r.count != null) { sample[id] = { count: r.count, hasSpace: r.count > 0 }; meters++; }
+      if (id.startsWith("meter:") && r?.hasSpace != null) samples.set(id, r);
     }
   }
-} catch (e) { console.error("meter occupancy failed:", e.message); }
-
-const seen = Object.keys(sample).length;
-console.log(`${new Date(now).toISOString()} slice ${slice}: ${carParks} car parks, ${meters} meter sections, ${seen} readings`);
-// A run that saw nothing must not overwrite a good slice with silence.
-if (seen === 0) { console.error("no readings; leaving the history untouched"); process.exit(0); }
-
-// ---- fold into the slice ---------------------------------------------------
-mkdirSync(DIR, { recursive: true });
-const idxPath = `${DIR}/index.json`;
-const index = readJSON(idxPath, { version: 1, ids: [], slices: [] });
-const ids = index.ids.slice(), known = new Set(ids);
-for (const id of Object.keys(sample).sort()) if (!known.has(id)) { ids.push(id); known.add(id); }  // append only: positions are the format
-const added = ids.length - index.ids.length;
-// The index also lists which hours have been recorded, so the app never asks
-// for a slice that does not exist yet — the history fills in over the first day.
-const slices = Array.isArray(index.slices) ? index.slices.slice() : [];
-const newSlice = !slices.includes(slice); if (newSlice) { slices.push(slice); slices.sort(); }
-
-const path = `${DIR}/${slice}.json`;
-const prev = readJSON(path, null);
-const old = prev ? C.decodeSlice(index.ids, prev.d) : {};
-const next = {};
-for (const id of ids) {
-  const s = sample[id];
-  next[id] = s ? C.foldSample(old[id], s.count, s.hasSpace) : old[id];
+  return samples;
 }
-const folded = Object.values(next).filter(Boolean).length;
 
-if (DRY) { console.log(`dry run: would fold ${seen} readings into ${slice} (${folded} places, ${added} new ids)`); process.exit(0); }
+function readFile(path) {
+  try { return JSON.parse(readFileSync(path, "utf8")); }
+  catch (error) { if (error.code === "ENOENT") return null; throw error; }
+}
 
-if (added || newSlice) writeJSON(idxPath, { version: 1, updatedAt: new Date(now).toISOString(), count: ids.length, slices, ids });
-writeJSON(path, { version: 1, at: new Date(now).toISOString(), slice, places: folded, d: C.encodeSlice(ids, next) });
-console.log(`folded into ${path} (${folded} places${added ? `, ${added} new ids` : ""}${newSlice ? ", new hour" : ""}); ${slices.length}/72 hours recorded`);
+// Never silently reset the id list or replace an unreadable historical slice.
+function checkArchive(index, prev, name, now) {
+  const { ids, slices } = index;
+  if (index.version !== 1 || !Array.isArray(ids) || index.count !== ids.length ||
+      new Set(ids).size !== ids.length || ids.some(id => typeof id !== "string" || !id || id in Object.prototype) ||
+      !Array.isArray(slices) || slices.includes(name) !== !!prev) throw new Error("Invalid pattern index or missing slice");
+  if (!prev) return;
+  const at = Date.parse(prev.at);
+  const bytes = C.base64ToBytes(prev.d);
+  if (![1, 2].includes(prev.version) || prev.slice !== name || !Number.isFinite(at) ||
+      at > now || C.sliceFor(at) !== name || !bytes.length || bytes.length % 3 || bytes.length > ids.length * 3 ||
+      C.bytesToBase64(bytes) !== prev.d || Object.keys(C.decodeSlice(ids, prev.d)).length !== prev.places) {
+    throw new Error("Invalid pattern slice " + name);
+  }
+  if (prev.version === 1) return;
+  if (!Array.isArray(prev.days) || !prev.days.length || prev.days.length > HISTORY.retain) throw new Error("Invalid dated history");
+  let last = "";
+  for (const row of prev.days) {
+    if (!decodeDay(row, name, ids.length) || row.date <= last || row.date > C.hkDate(at)) throw new Error("Invalid dated observation");
+    last = row.date;
+  }
+}
 
-function writeJSON(p, obj) { writeFileSync(p, JSON.stringify(obj) + "\n"); }
+export function foldHistory(index, prev, samples, now, holidays) {
+  const date = C.hkDate(now), name = C.sliceFor(now);
+  if (!samples.size || dayStatus(date, holidays) !== "normal") return null;
+  checkArchive(index, prev, name, now);
+  const ids = index.ids.slice(), known = new Set(ids);
+  for (const id of [...samples.keys()].sort()) if (!known.has(id)) ids.push(id);
+  const days = prev?.version === 2 ? prev.days.slice() : [];
+  const daily = new Uint8Array(Math.ceil(ids.length / 4));
+  if (days.at(-1)?.date === date) daily.set(C.base64ToBytes(days.pop().d));
+  const next = prev ? C.decodeSlice(index.ids, prev.d) : {};
+  let added = 0;
+  ids.forEach((id, i) => {
+    const r = samples.get(id);
+    if (!fresh(r?.updatedAt, now) || r.hasSpace == null || statusAt(daily, i)) return;
+    next[id] = C.foldSample(next[id], r.count, r.hasSpace);
+    daily[i >> 2] |= (r.hasSpace ? 2 : 1) << (2 * (i & 3));
+    added++;
+  });
+  if (!added) return null;
+  days.push({ date, d: C.bytesToBase64(daily) });
+  const slices = prev ? index.slices : [...index.slices, name].sort();
+  const at = dateOf(now);
+  return {
+    added,
+    index: !prev || ids.length !== index.ids.length ? { version: 1, updatedAt: at, count: ids.length, slices, ids } : index,
+    slice: { version: 2, at, slice: name, places: Object.keys(next).length, d: C.encodeSlice(ids, next), days: days.slice(-HISTORY.retain) },
+  };
+}
+
+async function collect(dry) {
+  const cal = readFile("data/holidays.json");
+  const holidays = new Set(cal?.dates);
+  const meters = readFile("data/meter_zones.json")?.index;
+  const [vacancy, occupancy] = await Promise.all([
+    get("https://api.data.gov.hk/v1/carpark-info-vacancy?data=vacancy").catch(e => console.error("vacancy feed failed:", e.message)),
+    get("https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv", true)
+      .catch(e => console.error("meter occupancy failed:", e.message)),
+  ]);
+  const now = Date.now(), name = C.sliceFor(now);
+  const idxPath = DIR + "/index.json", path = DIR + "/" + name + ".json";
+  const index = readFile(idxPath);
+  if (!index) throw new Error("Missing pattern index. Restore it before collecting.");
+  const sample = sampleFeeds(now, vacancy, occupancy, meters);
+  const update = foldHistory(index, readFile(path), sample, now, holidays);
+  console.log(dateOf(now), name, dayStatus(C.hkDate(now), holidays), sample.size, "fresh readings,", update?.added ?? 0, "new observations");
+  if (!update || dry) return;
+  if (update.index !== index) writeFileSync(idxPath, JSON.stringify(update.index) + "\n");
+  writeFileSync(path, JSON.stringify(update.slice) + "\n");
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await collect(process.argv.includes("--dry"));
+}

@@ -1,6 +1,10 @@
 // app.js — the screen. Everything that decides is in core.js; this file fetches,
 // stores and draws. Plain DOM, no framework, so it stays readable and small.
 import * as C from "./core.js";
+import { STATIONS, STATION_RADIUS_METRES, stationMatches, stationParking, stationPlace, stationWalk } from "./stations.js";
+import * as Trip from "./trip.js";
+import { parkingOffers } from "./offers.js";
+import { arrivalEstimate, arrivalText, dayStatus, HISTORY } from "./forecast.js";
 
 // ---------------------------------------------------------------- config ----
 const FEEDS = {
@@ -10,7 +14,7 @@ const FEEDS = {
   meterOcc: "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv",
 };
 const REFRESH = { info: 6 * 3600e3, meters: 24 * 3600e3, metersSnapshot: 7 * 86400e3, vacancy: 60e3, meterVac: 120e3 };
-const APP_VERSION = "2026-10-10a";                       // stamped by bump.py together with sw.js
+const APP_VERSION = "2026-12-18c";                       // stamped by bump.py together with sw.js
 const REPO_URL = "https://github.com/agsm26/hk-parking";  // issue reports go here
 const FETCH_TIMEOUT = 8000;
 // Map tiles: the Lands Department basemap through the CSDI portal (free, no
@@ -26,9 +30,9 @@ const qs = new URLSearchParams(location.search);
 // ------------------------------------------------------------- storage ----
 const LS = {
   get(k, fb) { try { const v = localStorage.getItem("chk_" + k); return v == null ? fb : JSON.parse(v); } catch { return fb; } },
-  set(k, v) { try { localStorage.setItem("chk_" + k, JSON.stringify(v)); } catch {} },
+  set(k, v) { try { localStorage.setItem("chk_" + k, JSON.stringify(v)); return true; } catch { return false; } },
 };
-// IndexedDB key-value for the big feed payloads (localStorage is too small).
+// IndexedDB holds the big feed payloads and the active parking photo.
 const IDB = (() => {
   let dbp = null;
   const open = () => dbp ||= new Promise((res, rej) => {
@@ -37,10 +41,29 @@ const IDB = (() => {
     r.onupgradeneeded = () => r.result.createObjectStore("kv");
     r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
   });
+  async function write(change) {
+    try {
+      const db = await open();
+      await new Promise((resolve, reject) => {
+        const t = db.transaction("kv", "readwrite");
+        t.oncomplete = resolve;
+        t.onerror = t.onabort = () => reject(t.error);
+        change(t.objectStore("kv"));
+      });
+      return true;
+    } catch { return false; }
+  }
   return {
     async get(k) { try { const db = await open(); return await new Promise((res, rej) => { const t = db.transaction("kv").objectStore("kv").get(k); t.onsuccess = () => res(t.result); t.onerror = () => rej(t.error); }); } catch { return undefined; } },
-    async set(k, v) { try { const db = await open(); await new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); } catch {} },
-    async clear() { try { const db = await open(); await new Promise((res) => { const t = db.transaction("kv", "readwrite"); t.objectStore("kv").clear(); t.oncomplete = res; t.onerror = res; }); } catch {} },
+    set: (k, v) => write(store => store.put(v, k)),
+    removePhoto: startedAt => write(store => {
+      const current = store.get("parkingPhoto");
+      current.onsuccess = () => {
+        if (current.result?.startedAt === startedAt) store.delete("parkingPhoto");
+      };
+    }),
+    // Clearing feed data must leave a driver's parking photo intact.
+    clear: () => write(store => ["info", "meters", "vac"].forEach(key => store.delete(key))),
   };
 })();
 
@@ -55,6 +78,7 @@ const S = {
   filter: migrateFilter({ ...C.DEFAULT_FILTER(), ...LS.get("filter", {}) }),
   sort: LS.get("sort", "bestMatch"),
   stay: LS.get("stay", 120),                                 // minutes, for the Cheapest sort
+  trip: LS.get("trip", null), tripLimit: 5,
   vehicles: LS.get("vehicles", []), activeVehicleId: LS.get("activeVehicleId", null),
   favs: LS.get("favs", []), recents: LS.get("recents", []), places: LS.get("places", []), searches: LS.get("searches", []),
   session: LS.get("session", null), lastSession: LS.get("lastSession", null), reports: LS.get("reports", []),
@@ -63,7 +87,11 @@ const S = {
   feed: [],                // normalised one-stop car parks
   meters: { zones: [], index: {} },
   carparks: [],            // merged list
-  vac: {}, vacAt: null, vacFromCache: false, infoAt: null, metersAt: null,
+  vac: {}, infoAt: null, metersAt: null,
+  vacancyFeeds: {
+    carparks: { readings: {}, at: null, state: "idle" },
+    meters: { readings: {}, at: null, state: "idle" },
+  },
   ranked: [], all: [], lastError: null, phase: "idle", busy: false,
   geo: { pos: null, status: "unknown", error: null },
   now: Date.now(), fixed: null,
@@ -108,16 +136,20 @@ function dialog({ title, text = "", fields = [], ok, cancel, okOnly = false, dan
     closeDialog(null);
     const el = $("dlg"); dlgOpener = document.activeElement; dlgResolve = resolve;
     const fld = fields.map(f => { const id = "dlg-" + f.id, lab = `<label for="${id}">${esc(f.label)}</label>`;
+      if (f.type === "file") return `<div class="fld">${lab}<input id="${id}" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif"></div>`;
       if (f.type === "select") return `<div class="fld">${lab}<select id="${id}">${f.options.map(o => `<option value="${esc(o[0])}"${o[0] === f.value ? " selected" : ""}>${esc(o[1])}</option>`).join("")}</select></div>`;
       if (f.type === "textarea") return `<div class="fld">${lab}<textarea id="${id}" rows="3" placeholder="${esc(f.placeholder || "")}">${esc(f.value || "")}</textarea></div>`;
       return `<div class="fld">${lab}<input id="${id}" type="${f.type || "text"}" placeholder="${esc(f.placeholder || "")}" value="${esc(f.value ?? "")}" autocomplete="off"></div>`; }).join("");
     el.innerHTML = `<div class="dlg-box"><h2 id="dlg-title">${esc(title)}</h2>${text ? `<p class="note">${esc(text)}</p>` : ""}${fld}<div class="row2">${okOnly ? "" : `<button class="secondary" id="dlg-cancel">${esc(cancel || L_("Cancel", "取消"))}</button>`}<button class="primary${danger ? " danger" : ""}" id="dlg-ok">${esc(ok || L_("OK", "確定"))}</button></div></div>`;
     el.hidden = false;
-    const values = () => Object.fromEntries(fields.map(f => [f.id, $("dlg-" + f.id).value]));
+    const values = () => Object.fromEntries(fields.map(f => {
+      const input = $("dlg-" + f.id);
+      return [f.id, f.type === "file" ? input.files[0] : input.value];
+    }));
     $("dlg-ok").onclick = () => closeDialog(fields.length ? values() : true);
     const c = $("dlg-cancel"); if (c) c.onclick = () => closeDialog(null);
     el.onclick = (e) => { if (e.target === el && !okOnly) closeDialog(null); };
-    el.onkeydown = (e) => { if (e.key === "Enter" && !["TEXTAREA", "SELECT"].includes(e.target.tagName)) { e.preventDefault(); $("dlg-ok").click(); } };
+    el.onkeydown = (e) => { if (e.key === "Enter" && e.target.type !== "file" && !["TEXTAREA", "SELECT", "BUTTON"].includes(e.target.tagName)) { e.preventDefault(); $("dlg-ok").click(); } };
     setTimeout(() => (el.querySelector("input, select, textarea") || $("dlg-ok")).focus(), 30);
   });
 }
@@ -130,7 +162,16 @@ function closeDialog(result) {
 // Keyboard and switch-control users: keep Tab inside the open layer, and put
 // focus back where it came from when the layer closes.
 let sheetOpener = null;
-function focusSheet() { const sh = $("sheet"); if (!sh.contains(document.activeElement)) sheetOpener = document.activeElement; setTimeout(() => sh.querySelector("[data-close]")?.focus({ preventScroll: true }), 80); }
+function focusSheet() {
+  const sheet = $("sheet");
+  if (!sheet.contains(document.activeElement)) sheetOpener = document.activeElement;
+  const close = sheet.querySelector("[data-close]");
+  requestAnimationFrame(() => {
+    if (close?.isConnected && !sheet.hidden && !sheet.contains(document.activeElement)) {
+      close.focus({ preventScroll: true });
+    }
+  });
+}
 function trapTab(container, e) {
   const f = [...container.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter(x => !x.disabled && x.offsetParent !== null);
   if (!f.length) return; const first = f[0], last = f[f.length - 1];
@@ -363,7 +404,11 @@ function originPoint() {
   const p = S.fixed || S.geo.pos; return p && C.inHK(p) ? p : null;
 }
 const outsideHK = () => S.origin.type === "current" && !!(S.fixed || S.geo.pos) && !C.inHK(S.fixed || S.geo.pos);
-function originLabel() { return S.origin.type === "place" ? S.origin.place.title : L_("Current location", "而家位置"); }
+function activeStation() {
+  const place = S.origin.type === "place" && S.origin.place;
+  return place?.kind === "station" && STATIONS.find(station => station.id === place.stationId);
+}
+function originLabel() { return S.origin.type === "place" ? T_(activeStation()) || S.origin.place.title : L_("Current location", "而家位置"); }
 
 let geoWatch = null;
 function startGeo() {
@@ -425,7 +470,10 @@ function adoptMergedIds(list) {
     const v = {}; for (const [k, x] of Object.entries(S.visits)) { const id = mv(k), o = v[id]; v[id] = o ? { ...o, n: (o.n || 0) + (x.n || 0), lastAt: Math.max(o.lastAt || 0, x.lastAt || 0) } : x; }
     S.visits = v; save("visits");
   }
-  if (S.session && to.has(S.session.id)) { S.session = { ...S.session, id: mv(S.session.id) }; save("session"); }
+  if (!savingSession && S.session && to.has(S.session.id) && !syncParkingSession()) {
+    S.session = { ...S.session, id: mv(S.session.id) };
+    persistSession(S.session);
+  }
 }
 
 async function loadInfo(force) {
@@ -458,7 +506,6 @@ async function loadMeters(force) {
   } catch (e) { /* meters are optional; car parks still work */ }
 }
 
-let lastMeterVac = 0;
 // Typical availability, recorded hourly by .github/workflows/patterns.yml.
 // Four small slices: this hour and the next three, so the app can say both
 // "usually tight now" and "usually easier in two hours".
@@ -468,7 +515,7 @@ async function loadPatterns() {
   try {
     if (!S.patterns.ids.length) {
       const idx = await fetchJSON("data/patterns/index.json", { timeout: 8000, retries: 0, quiet: true });
-      S.patterns.ids = Array.isArray(idx?.ids) ? idx.ids : [];
+      S.patterns.ids = idx?.version === 1 && Array.isArray(idx.ids) ? idx.ids : [];
       S.patterns.have = Array.isArray(idx?.slices) ? new Set(idx.slices) : null;   // null = older index, just try
     }
     if (!S.patterns.ids.length) return false;
@@ -487,8 +534,13 @@ async function loadPatterns() {
   } catch { /* the app is fully usable without any history */ }
   return false;
 }
-const pat = (id) => S.patterns.now?.[id] || null;
-const patLater = (id) => (S.patterns.later || []).map(x => ({ inHours: x.inHours, p: x.map?.[id] || null }));
+function recentPattern(at) {
+  const age = Date.now() - Date.parse(at);
+  return age >= 0 && age <= HISTORY.days * 86400e3;
+}
+const pat = (id) => recentPattern(S.patterns.at) ? S.patterns.now?.[id] || null : null;
+const patLater = (id) => (S.patterns.later || []).filter(x => recentPattern(x.at))
+  .map(x => ({ inHours: x.inHours, p: x.map?.[id] || null }));
 const dayTypeLabel = () => [L_("weekdays", "平日"), L_("Saturdays", "星期六"), L_("Sundays", "星期日")][C.dayType(Date.now())];
 
 // The whole day at one day type, for the "typical day" chart on a car park's
@@ -504,7 +556,10 @@ async function loadPatternDay(dt) {
   const day = await Promise.all(Array.from({ length: C.PATTERN.hours }, async (_, h) => {
     const name = C.sliceName(dt, h);
     if (have && !have.has(name)) return null;                                    // not recorded yet
-    try { return C.decodeSlice(S.patterns.ids, (await fetchJSON(`data/patterns/${name}.json`, { timeout: 8000, retries: 0, quiet: true }))?.d); }
+    try {
+      const slice = await fetchJSON(`data/patterns/${name}.json`, { timeout: 8000, retries: 0, quiet: true });
+      return recentPattern(slice?.at) ? C.decodeSlice(S.patterns.ids, slice.d) : null;
+    }
     catch { return null; }
   }));
   if (day.some(Boolean)) patternDays[dt] = day;                                  // offline: try again next time
@@ -543,16 +598,64 @@ function showDayChart(id) {
   loadPatternDay(dt).then(() => { if (sheetFor === id && $("daychart")) $("daychart").innerHTML = dayChartHTML(id); });
 }
 
-async function loadVacancy(force) {
+let vacancyCacheLoaded = false;
+
+async function restoreVacancy() {
+  if (vacancyCacheLoaded) return;
+  vacancyCacheLoaded = true;
   const cached = await IDB.get("vac");
-  if (cached && !Object.keys(S.vac).length) { S.vac = cached.vac; S.vacAt = cached.at; S.vacFromCache = true; }
-  if (!force && S.vacAt && Date.now() - S.vacAt < REFRESH.vacancy && Object.keys(S.vac).length) return;
-  let ok = false; const merged = { ...S.vac };
-  try { const j = await fetchJSON(FEEDS.vacancy); Object.assign(merged, C.normalizeVacancy(j.results || [])); ok = true; } catch (e) { S.lastError = e.message; }
-  if (Object.keys(S.meters.index).length && (force || Date.now() - lastMeterVac > REFRESH.meterVac)) {
-    try { const t = await fetchText(FEEDS.meterOcc); Object.assign(merged, C.meterReadings(t, S.meters.index, Date.now())); lastMeterVac = Date.now(); ok = true; } catch {}
+  for (const [id, readings] of Object.entries(cached?.vac || {})) {
+    const key = id.startsWith("meter:") ? "meters" : "carparks";
+    const feed = S.vacancyFeeds[key];
+    feed.readings[id] = readings;
+    feed.state = "cached";
+    // Older caches stored one combined fetch time. Use the newest reading in
+    // each source as a conservative age until a separate fetch succeeds.
+    for (const reading of Object.values(readings)) {
+      if (Number.isFinite(reading.updatedAt) && reading.updatedAt <= Date.now()) {
+        feed.at = Math.max(feed.at ?? 0, reading.updatedAt);
+      }
+    }
   }
-  if (ok) { S.vac = merged; S.vacAt = Date.now(); S.vacFromCache = false; if (!S.lastError || ok) S.lastError = null; await IDB.set("vac", { vac: merged, at: S.vacAt }); }
+  for (const [key, feed] of Object.entries(S.vacancyFeeds)) {
+    if (Number.isFinite(cached?.receivedAt?.[key])) feed.at = cached.receivedAt[key];
+  }
+}
+
+async function refreshVacancyFeed(feed, url, interval, force, read) {
+  if (!force && feed.state === "updated" && Date.now() - feed.at < interval) return false;
+  try {
+    const readings = await read();
+    if (!Object.keys(readings).length) throw new Error("Empty vacancy feed");
+    feed.readings = readings;
+    feed.at = Date.now();
+    feed.state = "updated";
+    return true;
+  } catch (error) {
+    feed.state = "failed";
+    logError(url, error.message);
+    return false;
+  }
+}
+
+async function loadVacancy(force) {
+  await restoreVacancy();
+  const { carparks, meters } = S.vacancyFeeds;
+  const changes = await Promise.all([
+    refreshVacancyFeed(carparks, FEEDS.vacancy, REFRESH.vacancy, force, async () => {
+      const data = await fetchJSON(FEEDS.vacancy, { quiet: true });
+      if (!Array.isArray(data?.results)) throw new Error("Invalid car park vacancy response");
+      return C.normalizeVacancy(data.results);
+    }),
+    Object.keys(S.meters.index).length && refreshVacancyFeed(meters, FEEDS.meterOcc, REFRESH.meterVac, force, async () => {
+      const csv = await fetchText(FEEDS.meterOcc, { quiet: true });
+      return C.meterReadings(csv, S.meters.index, Date.now());
+    }),
+  ]);
+  S.vac = { ...carparks.readings, ...meters.readings };
+  if (changes.some(Boolean)) {
+    await IDB.set("vac", { vac: S.vac, receivedAt: { carparks: carparks.at, meters: meters.at } });
+  }
 }
 
 async function refresh(force = false) {
@@ -585,13 +688,21 @@ function rerank() {
   S.all = C.rank(records, ctx, S.sort);
   S.ranked = ctx.origin ? C.applyFilter(S.filter, S.all) : [];
 }
-const recommended = () => S.ranked.find(r => r.score > 0 && (r.level === "available" || r.level === "limited")) || S.ranked.find(r => r.score > 0) || null;
+function planningFilter() {
+  const v = vehicle();
+  const rate = Math.min(S.filter.maxHourlyRateHKD ?? Infinity, v?.maxHourlyRateHKD ?? Infinity);
+  return { ...S.filter, vehicleType: v?.type || S.filter.vehicleType,
+    requiresListedCharger: !!v?.needsEVCharging, maxHourlyRateHKD: Number.isFinite(rate) ? rate : null };
+}
+const recommended = () => {
+  const filter = planningFilter();
+  return S.ranked.find(r => C.isParkingOption?.(r, filter)) || null;
+};
 const mapItems = () => originPoint() ? S.ranked : C.applyFilter({ ...S.filter, maxDistanceMetres: null }, S.all);
 const rec = (id) => S.all.find(r => r.id === id) || null;
 function alternatives(id, n = 2) {
   const target = rec(id); if (!target) return [];
-  return S.all.filter(r => r.id !== id && (r.level === "available" || r.level === "limited") && r.score > 0)
-    .sort((a, b) => C.distM(a.cp, target.cp) - C.distM(b.cp, target.cp)).slice(0, n);
+  return C.parkingAlternatives?.(target, S.all, planningFilter(), n) || [];
 }
 function emptyReason() {
   if (S.ranked.length) return null;
@@ -602,17 +713,44 @@ function emptyReason() {
   if (C.bandOf(S.filter) !== "all" && C.applyFilter(C.applyBand(S.filter, "all"), S.all).length) return "outOfBand";
   return "noMatches";
 }
-function lastUpdatedText() {
-  if (!S.vacAt) return L_("No data yet", "未有資料");
-  const s = Math.max(0, Math.round((S.now - S.vacAt) / 1000));
-  const pre = S.vacFromCache ? L_("Cached data from", "快取資料，") : L_("Live data updated", "即時資料更新於");
-  if (s < 60) return `${pre} ${s} ${L_("sec ago", "秒前")}`;
-  if (s < 3600) return `${pre} ${Math.floor(s / 60)} ${L_("min ago", "分鐘前")}`;
-  return `${pre} ${Math.floor(s / 3600)} ${L_("h ago", "小時前")}`;
+function feedStatusText(feed) {
+  if (feed.at == null) {
+    return feed.state === "failed" ? L_("Update failed", "更新失敗")
+      : feed.state === "cached" ? L_("Cached data", "快取資料") : L_("No data yet", "未有資料");
+  }
+  const s = Math.max(0, Math.round((S.now - feed.at) / 1000));
+  const age = s < 60 ? `${s} ${L_("sec ago", "秒前")}`
+    : s < 3600 ? `${Math.floor(s / 60)} ${L_("min ago", "分鐘前")}`
+    : `${Math.floor(s / 3600)} ${L_("h ago", "小時前")}`;
+  const label = feed.state === "failed" ? L_("Update failed · last received", "更新失敗 · 上次收到資料")
+    : feed.state === "cached" || !S.online ? L_("Cached", "快取資料") : L_("Updated", "更新於");
+  return `${label} ${age}`;
+}
+
+function vacancyStatusHTML() {
+  const line = (key, name) => `<span data-feed-status="${key}">${esc(name)} · ${esc(feedStatusText(S.vacancyFeeds[key]))}</span>`;
+  return `<div class="feed-status">${line("carparks", L_("Car parks", "停車場"))}${line("meters", L_("Meters", "咪錶"))}</div>`;
 }
 
 // ------------------------------------------------------------- render ----
 const LEVEL_ICON = { available: "✓", limited: "!", full: "✕", unknown: "?" };
+
+function entranceLabel(cp) {
+  const confidence = C.entranceConfidence?.(cp);
+  if (confidence === "street") return "";
+  if (confidence === "verified") return L_("Verified entrance", "已核實車輛入口");
+  if (cp.entranceGuide) return L_("Published entrance street", "已公佈入口街道");
+  if (confidence === "mapped" && C.hasEntrance(cp)) return L_("Mapped entrance", "地圖標示入口");
+  return L_("Location approximate", "位置為約略");
+}
+
+function navLabel(cp) {
+  if (cp.kind === "onStreetMeter") return L_("Navigate to the bays", "導航去咪錶位");
+  if (C.entranceConfidence?.(cp) === "verified") return L_("Navigate to verified entrance", "導航去已核實入口");
+  if (C.hasEntrance(cp)) return L_("Navigate to mapped entrance", "導航去地圖標示入口");
+  return L_("Navigate to approximate location", "導航去約略位置");
+}
+
 function badge(r, large = false) {
   const lv = r.level, c = r.reading?.count, en = S.lang === "en";
   const head = (lv === "available" || lv === "limited") ? (c != null ? c : L_("Spaces", "有位")) : lv === "full" ? L_("Full", "爆滿") : "—";
@@ -627,14 +765,21 @@ function cardHTML(r, extra = "") {
   else if (r.fit.kind !== "notConfirmed" || cp.height.metres != null) tags.push(`<span class="tag ${r.fit.kind === "fits" ? "ok" : r.fit.kind === "tight" ? "warn" : r.fit.kind === "doesNotFit" ? "full" : ""}">↕ ${esc(C.heightText(cp.height, S.lang))}</span>`);
   if (r.stay) tags.push(`<span class="tag ${r.stay.tooLong ? "warn" : ""}">$ ${esc(C.stayText(r.stay, S.stay, S.lang))}</span>`);   // Cheapest: the whole stay
   else if (r.estHourly != null) tags.push(`<span class="tag">$ ${esc(fmtHourly(r.estHourly, r.hourlyIsEstimate))}</span>`);
-  if (cp.facilities.includes("evCharger")) tags.push(`<span class="tag">⚡ ${esc(L_("EV", "充電"))}</span>`);
+  const v = vehicle(), ev = C.evAvailability?.(cp, v?.type || "privateCar", r.reading, S.now);
+  if (ev) {
+    const vacancy = ev.free == null ? L_("EV vacancy unknown", "電動車空位不詳")
+      : L_(`${ev.free} EV ${ev.free === 1 ? "bay" : "bays"} vacant`, `電動車空位 ${ev.free} 個`);
+    const tag = `<span class="tag${ev.free === 0 ? " full" : ""}" data-ev-tag>⚡ ${esc(vacancy)}</span>`;
+    if (S.filter.evCharging || v?.needsEVCharging) tags.unshift(tag); else tags.push(tag);
+  }
   if (cp.isMall) tags.push(`<span class="tag">🛍 ${esc(L_("Mall", "商場"))}</span>`);
   const vc = visitCount(cp.id);
   if (vc) tags.push(`<span class="tag ok">Ⓟ ${esc(vc >= 2 ? L_(`Parked ${vc}×`, `泊過 ${vc} 次`) : L_("Parked before", "泊過"))}</span>`);
   if (C.isInfoOnly(cp)) tags.push(`<span class="tag">📄 ${esc(L_("Info only", "只有資料"))}</span>`);
   const ptag = C.patternTag(pat(cp.id), S.lang); if (ptag) tags.push(`<span class="tag hist">📈 ${esc(ptag)}</span>`);
   if (r.isOpen === false) tags.push(`<span class="tag full">${esc(L_("Closed", "閂咗"))}</span>`);
-  if (!C.hasEntrance(cp)) tags.push(`<span class="tag">📍 ${esc(L_("Location approximate", "位置為約略"))}</span>`);
+  const entrance = entranceLabel(cp);
+  if (entrance) tags.push(`<span class="tag">📍 ${esc(entrance)}</span>`);
   return `<button class="card ${extra}" data-cp="${esc(cp.id)}">
     <div class="card-top"><div class="card-name"><h2>${fav ? "★ " : ""}${esc(T_(cp.name))}</h2><p>${esc(T_(cp.address))}</p>
       <div class="meta">${r.dist != null ? `<span title="${esc(L_("Straight-line distance", "直線距離"))}">➤ ${esc(C.fmtDist(r.dist, S.lang))}</span>` : ""}${freshHTML(r)}</div></div>${badge(r)}</div>
@@ -659,9 +804,201 @@ function filtersHTML(withSort) {
   return h + `</div>`;
 }
 
+function plannerButton(r, purpose, style = "secondary") {
+  const name = T_(r.cp.name);
+  const label = purpose === "primary" ? navLabel(r.cp) : L_("Navigate to backup", "導航去後備停車場");
+  return `<button class="${style}" data-planner-action="${purpose}" data-nav="${esc(r.id)}"
+    aria-label="${esc(`${label} · ${name}`)}">➤ ${esc(label)}</button>`;
+}
+
+function backupHTML(backup) {
+  if (!backup) return `<p class="note backup-note">${esc(L_("No confirmed backup matches your filters.", "暫時冇符合篩選條件嘅已確認後備車位。"))}</p>`;
+  return `<section id="parking-backup" class="parking-backup" aria-labelledby="backup-title">
+    <h2 class="sect" id="backup-title">${esc(L_("Backup parking", "後備停車場"))}</h2>
+    ${cardHTML(backup)}${plannerButton(backup, "backup")}
+  </section>`;
+}
+
+// The planned comparison has its own prices and estimates. Live rankings and
+// navigation below it continue to use today's current vacancy readings.
+const currentTrip = () => Trip.activeTrip(S.trip, Date.now());
+const hkt = (ms) => new Intl.DateTimeFormat(S.lang === "en" ? "en-HK" : "zh-HK", {
+  month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: "Asia/Hong_Kong",
+}).format(ms);
+const hkd = (value) => `HK$${Number.isInteger(value) ? value : value.toFixed(2).replace(/0$/, "")}`;
+
+async function editTrip() {
+  const saved = currentTrip();
+  const start = Math.ceil(Date.now() / 60e3) * 60e3;
+  let values = {
+    arrival: Trip.hkDateTimeInput(saved?.arrival >= start ? saved.arrival : start),
+    departure: Trip.hkDateTimeInput(saved?.arrival >= start ? saved.departure : start + 2 * 3600e3),
+  };
+  let message = L_("Prices use Hong Kong time.", "以香港時間計算車費。");
+  for (;;) {
+    values = await dialog({ title: L_("Plan a stay", "計劃泊車"), text: message, ok: L_("Compare", "比較"),
+      fields: [
+        { id: "arrival", type: "datetime-local", label: L_("Arrival (Hong Kong time)", "到達（香港時間）"), value: values.arrival },
+        { id: "departure", type: "datetime-local", label: L_("Departure (Hong Kong time)", "離開（香港時間）"), value: values.departure },
+      ],
+    });
+    if (!values) return;
+    const trip = Trip.parseTrip(values.arrival, values.departure, Date.now());
+    if (!trip.error) {
+      S.trip = trip;
+      S.tripLimit = 5;
+      save("trip");
+      render();
+      $("trip-comparison")?.focus();
+      return;
+    }
+    message = {
+      invalid: L_("Enter a valid arrival and departure time.", "請輸入有效嘅到達同離開時間。"),
+      order: L_("Departure must be after arrival.", "離開時間要遲過到達時間。"),
+      past: L_("Choose an arrival time from now onward.", "請選擇而家或之後到達。"),
+      length: L_("Choose a stay of up to seven days.", "請選擇最長七日嘅泊車時間。"),
+    }[trip.error];
+  }
+}
+
+function tripControlHTML(trip) {
+  if (!stayCosts()) return "";
+  return trip ? `<div class="trip-controls">
+    <p class="note">${esc(`${hkt(trip.arrival)} → ${hkt(trip.departure)} · ${L_("Hong Kong time", "香港時間")}`)}</p>
+    <div class="row2"><button class="secondary" data-act="editTrip">${esc(L_("Edit stay", "修改泊車時間"))}</button>
+      <button class="quiet" data-act="clearTrip">${esc(L_("Clear plan", "清除計劃"))}</button></div>
+  </div>` : `<button class="secondary trip-start" data-act="editTrip">${esc(L_("Plan a stay", "計劃泊車"))}</button>`;
+}
+
+function quotePrice(quote) {
+  if (quote.base?.tooLong) return L_(`Maximum stay ${quote.base.maxStay} min`, `最多泊 ${quote.base.maxStay} 分鐘`);
+  if (!quote.base) return L_("Price unavailable", "未有收費資料");
+  return hkd(quote.base.total);
+}
+
+function quoteNotes(quote) {
+  const notes = [];
+  if (!quote.holidayCalendarKnown && quote.base && !quote.base.tooLong) notes.push(L_("Holiday rates may differ.", "假期收費可能唔同。"));
+  if (quote.arrivalOpen === false) notes.push(L_("Closed at planned arrival.", "預計到達時已關閉。"));
+  if (quote.arrivalOpen == null) notes.push(L_("Opening hours unconfirmed.", "開放時間未確認。"));
+  if (quote.arrivalOpen !== false && quote.exitOpen === false) notes.push(L_("Check whether exit is possible at your departure time.", "請確認預計離開時間可否駛出。"));
+  return notes.map(note => `<p class="note">${esc(note)}</p>`).join("");
+}
+
+function tripOffersHTML(cp, trip, expanded = false) {
+  const offers = parkingOffers(cp, S.static?.curated, trip.arrival, trip.departure, Date.now(), S.holidays)
+    .filter(offer => offer.status !== "outside-window");
+  if (!offers.length) return "";
+  return `<details class="trip-offers" data-trip-offers ${expanded ? "open" : ""}>
+    <summary>${esc(L_("Conditional mall offers", "有條件商場泊車優惠"))}</summary>
+    ${offers.map(offer => `<div class="trip-offer">
+      <p><strong>${esc(T_(offer.title))}</strong></p>
+      <p class="note">${esc(L_(`Recorded allowance · up to ${offer.freeMinutes} min free`, `優惠紀錄 · 最多免費 ${offer.freeMinutes} 分鐘`))}</p>
+      <p class="note">${esc(T_(offer.terms))}</p>
+      <p class="note">${esc(offer.status === "check-current-terms" ? L_("Check current terms before relying on this offer.", "使用前請確認最新條款。")
+        : L_("Spending, payment and redemption conditions apply.", "須符合消費、付款及換領條件。"))}</p>
+      <p class="note"><a href="${esc(offer.sourceURL)}" target="_blank" rel="noopener noreferrer">${esc(L_("Operator terms", "營辦商條款"))}</a>
+        · ${esc(L_(`Checked ${offer.checkedOn}`, `核對日期 ${offer.checkedOn}`))}
+        · ${esc(offer.validThrough ? L_(`Expires ${offer.validThrough}`, `到期日 ${offer.validThrough}`) : L_("Expiry unspecified", "未有到期日"))}</p>
+    </div>`).join("")}
+  </details>`;
+}
+
+// Load just the planned arrival hour. Keep this separate from the legacy
+// chart cache, which stores undated rolling averages rather than observations.
+const arrivalHistory = new Map();
+function loadArrivalHistory(trip) {
+  const now = Date.now();
+  if (trip.arrival <= now || trip.arrival - now > HISTORY.horizon * 86400e3 ||
+      dayStatus(C.hkDate(trip.arrival), S.holidays) !== "normal") return;
+  const key = C.sliceFor(trip.arrival), previous = arrivalHistory.get(key);
+  if (previous?.pending || (previous && now - previous.at < 5 * 60e3)) return;
+  arrivalHistory.set(key, { ...previous, pending: true, at: now });
+  const opts = { quiet: true, retries: 0 };
+  const index = S.patterns.ids.length ? Promise.resolve({ version: 1, ids: S.patterns.ids })
+    : fetchJSON("data/patterns/index.json", opts);
+  Promise.all([index, fetchJSON(`data/patterns/${key}.json`, opts)]).then(([index, slice]) => {
+    arrivalHistory.set(key, { ids: index?.version === 1 ? index.ids : [], slice, at: Date.now() });
+  }).catch(() => {
+    arrivalHistory.set(key, { ids: [], slice: null, at: Date.now() });
+  }).finally(() => {
+    const active = currentTrip();
+    if (active && C.sliceFor(active.arrival) === key) render();
+  });
+}
+
+function arrivalPresentation(cp, trip) {
+  const now = Date.now(), history = arrivalHistory.get(C.sliceFor(trip.arrival));
+  const reading = arrivalEstimate(cp.id, { ids: history?.ids, slice: history?.slice,
+    arrival: trip.arrival, now, holidays: S.holidays, vehicleType: vehicle()?.type || "privateCar", altIds: cp.altIds });
+  const message = trip.arrival < now ? L_("The planned arrival time has passed.", "已過預計到達時間。")
+    : history?.pending && !history.slice && reading.kind === "insufficient" ? L_("Checking arrival history…", "查緊過往到達時段紀錄…")
+      : arrivalText(reading, S.lang);
+  return { message, available: !!reading.confidence };
+}
+
+function arrivalEstimateHTML({ message }) {
+  return `<p class="note arrival-estimate" data-arrival-estimate><b>${esc(L_("Historical estimate", "過往紀錄估算"))}</b> · ${esc(message)}</p>`;
+}
+
+function tripComparisonHTML(trip) {
+  if (!trip || !stayCosts()) return "";
+  const o = originPoint();
+  const station = activeStation();
+  const expanded = new Set([...document.querySelectorAll("#trip-comparison [data-trip-offers][open]")]
+    .map(item => item.closest("[data-trip-park]")?.dataset.tripPark));
+  const filter = planningFilter();
+  if (station) {
+    filter.includeMeters = false;
+    filter.maxDistanceMetres = Math.min(filter.maxDistanceMetres ?? Infinity, STATION_RADIUS_METRES);
+  }
+  const options = o ? Trip.plannedQuotes(S.all, trip, { filter, holidays: S.holidays }) : [];
+  if (options.length) loadArrivalHistory(trip);
+  const shown = options.slice(0, S.tripLimit).map(item => ({ ...item, history: arrivalPresentation(item.row.cp, trip) }));
+  const unavailable = shown[0]?.history;
+  const sharedHistory = unavailable && shown.every(({ history }) => !history.available && history.message === unavailable.message);
+  const body = !o ? `<p class="note">${esc(L_("Choose a destination or allow location to compare nearby prices.", "請選擇目的地或允許定位，比較附近收費。"))}</p>`
+    : !options.length ? `<p class="note">${esc(L_("No car parks match the filters and planned arrival.", "冇停車場符合篩選條件同預計到達時間。"))}</p>`
+      : shown.map(({ row, quote, history }) => `<article class="trip-option" data-trip-park="${esc(row.id)}">
+        <div class="trip-option-head"><button class="trip-place" data-cp="${esc(row.id)}">${esc(T_(row.cp.name))}</button>
+          <strong data-trip-price>${esc(quotePrice(quote))}</strong></div>
+        ${row.dist != null ? `<p class="note">${esc(C.fmtDist(row.dist, S.lang))} · ${esc(L_("straight line", "直線"))}</p>` : ""}
+        ${quoteNotes(quote)}
+        ${sharedHistory ? "" : arrivalEstimateHTML(history)}
+        ${tripOffersHTML(row.cp, trip, expanded.has(row.id))}
+      </article>`).join("");
+  return `<section class="section trip-comparison" id="trip-comparison" tabindex="-1" aria-labelledby="trip-comparison-title">
+    <h2 id="trip-comparison-title">${esc(L_("Compare stay costs", "比較泊車收費"))}</h2>
+    <p class="note">${esc(L_("Standard estimates for the whole stay. Historical estimates use earlier comparable days. Live filters use current readings.", "全段泊車時間嘅標準收費估算。空位估算根據過往同類日子。即時篩選使用目前數據。"))}</p>
+    ${station ? `<p class="note">${esc(L_("Car parks within 1 km of the station.", "車站 1 公里內嘅停車場。"))}</p>` : ""}
+    ${sharedHistory ? arrivalEstimateHTML(unavailable) : ""}
+    ${body}
+    ${options.length > S.tripLimit ? `<button class="more" data-act="moreTrip">${esc(L_("Show more stay prices", "睇多啲泊車收費"))}</button>` : ""}
+  </section>`;
+}
+
+function detailTripHTML(cp) {
+  const trip = currentTrip();
+  if (!trip || !stayCosts()) return "";
+  const quote = Trip.stayQuote(cp, trip, S.holidays);
+  loadArrivalHistory(trip);
+  return `<div class="detail-trip"><p><b>${esc(L_("Planned stay", "已計劃泊車"))}</b> · ${esc(quotePrice(quote))}</p>
+    <p class="note">${esc(`${hkt(trip.arrival)} → ${hkt(trip.departure)} · ${L_("standard estimate, Hong Kong time", "標準收費估算，香港時間")}`)}</p>
+    ${quoteNotes(quote)}${arrivalEstimateHTML(arrivalPresentation(cp, trip))}${tripOffersHTML(cp, trip, !!$("sheet").querySelector("[data-detail-trip] [data-trip-offers][open]"))}</div>`;
+}
+
+const tripControls = (node) => [...(node?.querySelectorAll("button, summary, a") || [])];
+
 function renderFind() {
   const el = $("panel-find");
-  const o = originPoint(), reason = emptyReason(), r0 = recommended();
+  const reason = emptyReason(), r0 = recommended();
+  const backup = r0 ? alternatives(r0.id, 1)[0] : null;
+  const active = document.activeElement;
+  const action = el.contains(active) ? active.dataset.plannerAction : null;
+  const backupCard = active.closest("#parking-backup") && active.dataset.cp;
+  const priorTripRow = active.closest("[data-trip-park]");
+  const tripFocus = tripControls(priorTripRow).indexOf(active);
+  const trip = currentTrip();
   let body = "";
   const offlineBar = !S.online ? `<div class="offline-bar" role="status">📡 ${esc(L_("You're offline. Showing the last data received; counts may be out of date.", "你而家離線。顯示最後收到嘅資料，數字可能已過時。"))}</div>` : "";
   if (reason === "loading") body = `<div class="state"><div class="ic">⏳</div><p>${esc(L_("Loading live car park data…", "載入緊即時車位資料…"))}</p></div>`;
@@ -675,23 +1012,38 @@ function renderFind() {
     const hid = C.hiddenNearer ? C.hiddenNearer(S.filter, S.all, S.ranked) : null;
     if (hid) { const names = [...new Set(hid.keys.map(k => T_(C.FILTER_NAME[k] || C.lt("other filters", "其他篩選"))))].join(L_(", ", "、")), d = C.fmtDist(hid.nearest, S.lang);
       body += `<div class="hidden-near" role="status"><span>ⓘ ${esc(L_(`${hid.count} nearer place${hid.count > 1 ? "s" : ""} with spaces (closest ${d}) hidden by: ${names}`, `有 ${hid.count} 個更近又有位嘅地方（最近 ${d}）被篩選隱藏：${names}`))}</span><button data-unhide="${esc(hid.keys.join(","))}">${esc(L_("Show them", "顯示"))}</button></div>`; }
-    if (r0) body += `<div class="sect"><span class="accent">✦ ${esc(L_("Recommended now", "而家最推薦"))}</span></div>${cardHTML(r0, "rec")}
+    if (r0) body += `<h2 class="sect" id="parking-recommendation" tabindex="-1"><span class="accent">✦ ${esc(L_("Recommended now", "而家最推薦"))}</span></h2>${cardHTML(r0, "rec")}
       <p class="reasons">${esc(r0.reasons.slice(0, 4).map(x => C.reasonText(x, S.lang)).join(" · "))}</p>
-      <div class="row2"><button class="primary" data-nav="${esc(r0.id)}">➤ ${esc(L_("Navigate", "導航"))}</button><button class="secondary" data-cp="${esc(r0.id)}">ⓘ ${esc(L_("Details", "詳情"))}</button></div>`;
-    const here = S.ranked.filter(r => r.dist != null && r.dist <= 250 && r.id !== r0?.id).sort((a, b) => a.dist - b.dist).slice(0, 3);
+      <div class="row2">${plannerButton(r0, "primary", "primary")}<button class="secondary" data-cp="${esc(r0.id)}">ⓘ ${esc(L_("Details", "詳情"))}</button></div>
+      ${backupHTML(backup)}`;
+    else body += `<p class="note">${esc(L_("No confirmed spaces match your filters.", "暫時冇符合篩選條件嘅已確認空位。"))}</p>`;
+    const others = S.ranked.filter(r => r.id !== r0?.id && r.id !== backup?.id);
+    const here = others.filter(r => r.dist != null && r.dist <= 250).sort((a, b) => a.dist - b.dist).slice(0, 3);
     if (here.length) body += `<div class="sect"><span>📍 ${esc(L_("Right here (within 250 m)", "就喺呢度（250 米內）"))}</span></div>${here.map(r => cardHTML(r)).join("")}`;
-    const rest = S.ranked.filter(r => r.id !== r0?.id && !here.includes(r));
+    const rest = others.filter(r => !here.includes(r));
     body += `<div class="sect"><span>${esc(L_(`Nearby, ranked by ${T_(C.SORT_LABEL[S.sort]).toLowerCase()}`, `附近 · 按${T_(C.SORT_LABEL[S.sort])}排序`))}</span><small>${rest.length}</small></div>`;
     body += rest.slice(0, S.limit || 20).map(r => cardHTML(r)).join("");
     if (rest.length > (S.limit || 20)) body += `<button class="more" id="more">${esc(L_(`Show ${Math.min(20, rest.length - (S.limit || 20))} more`, `睇多 ${Math.min(20, rest.length - (S.limit || 20))} 個`))}</button>`;
   }
   el.innerHTML = `<h1 id="h-find">${esc(L_("Find Parking", "搵車位"))}</h1>
     <button class="searchbox" id="open-search"><span aria-hidden="true">🔍</span>${S.origin.type === "place" ? `<span class="val">${esc(originLabel())}</span><span class="loc" id="use-loc" role="button" aria-label="${esc(L_("Use current location", "用而家位置"))}">➤</span>` : `<span class="ph">${esc(L_("Where are you going?", "你去邊度？"))}</span>`}</button>
+    ${stationPanelHTML()}
+    ${tripControlHTML(trip)}
     ${filtersHTML(true)}
     <button class="primary" id="find-now">Ⓟ ${esc(L_("Find Parking Now", "即刻搵位"))}</button>
-    <div class="status"><span aria-live="polite">${S.vacFromCache ? "💾" : "●"} ${esc(lastUpdatedText())}</span><span><button data-sort-menu>⇅ ${esc(T_(C.SORT_LABEL[S.sort]))}</button> · <button data-tab="map">🗺 ${esc(L_("Map", "地圖"))}</button></span></div>
-    ${offlineBar}${body}
+    <div class="status">${vacancyStatusHTML()}<span><button data-sort-menu>⇅ ${esc(T_(C.SORT_LABEL[S.sort]))}</button> · <button data-tab="map">🗺 ${esc(L_("Map", "地圖"))}</button></span></div>
+    ${offlineBar}${tripComparisonHTML(trip)}${body}
     <footer class="attr">${esc(L_("Live data: Transport Department via DATA.GOV.HK · Map © Lands Department (CSDI) · Other car parks © OpenStreetMap contributors · Distances are straight-line, not driving distance · Estimates only, verify on site.", "即時資料：運輸署（資料一線通）· 地圖 © 地政總署（空間數據共享平台）· 其他停車場 © OpenStreetMap 貢獻者 · 距離為直線而非行車距離 · 只供參考，以現場為準。"))}</footer>`;
+  if (action || backupCard) {
+    const selector = action
+      ? `[data-planner-action="${CSS.escape(action)}"][data-nav="${CSS.escape(active.dataset.nav)}"]`
+      : `#parking-backup [data-cp="${CSS.escape(backupCard)}"]`;
+    const replacement = el.querySelector(selector);
+    (replacement || $("parking-recommendation") || $("find-now")).focus({ preventScroll: true });
+  } else if (tripFocus >= 0 || active.id === "trip-comparison") {
+    const row = priorTripRow && el.querySelector(`[data-trip-park="${CSS.escape(priorTripRow.dataset.tripPark)}"]`);
+    (tripControls(row)[tripFocus] || $("trip-comparison") || $("find-now")).focus({ preventScroll: true });
+  }
 }
 
 function emptyStateHTML(reason) {
@@ -712,17 +1064,114 @@ function emptyStateHTML(reason) {
 
 // ------------------------------------------------------------- detail ----
 let sheetFor = null, miniMap = null;
+
+function detailAlternativesHTML(r) {
+  const hasSpaces = r.level !== "full" && r.level !== "unknown";
+  if (hasSpaces && recommended()?.id !== r.id) return "";
+  const alts = alternatives(r.id, hasSpaces ? 1 : 2);
+  if (!alts.length) return "";
+  const title = hasSpaces ? L_("Backup parking", "後備停車場")
+    : r.level === "full" ? L_("This car park is full. Nearby alternatives:", "呢個停車場爆滿，附近另有：")
+      : L_("No live data here. Nearby with spaces:", "呢度冇即時資料，附近有位嘅：");
+  return `<div class="sect"><span>${esc(title)}</span></div>${alts.map(a =>
+    `<div class="detail-alternative">${cardHTML(a)}${plannerButton(a, "alternative")}</div>`).join("")}`;
+}
+
+function entranceDetailsHTML(cp) {
+  const kind = C.entranceConfidence?.(cp) || (cp.kind === "onStreetMeter" ? "street" : "approximate");
+  const title = entranceLabel(cp);
+  const guide = cp.entranceGuide;
+  let explanation = L_("The pin marks the car park’s location. Follow vehicle entrance signs when you arrive.", "圖釘標示停車場大約位置。到達後請留意車輛入口指示。");
+  if (kind === "street") {
+    explanation = L_("The pin marks the middle of the street section. Bays run along the kerb.", "圖釘標示路段中間，泊位沿路邊分佈。");
+  } else if (kind === "verified") {
+    explanation = L_("The navigation pin marks the published vehicle entrance.", "導航圖釘標示已公佈嘅車輛入口。");
+  } else if (cp.entrance?.candidateCount > 1) {
+    explanation = L_("Several entrances are mapped nearby. Navigation points to the car park’s approximate location.", "附近有幾個地圖標示入口。導航會帶你去停車場嘅約略位置。");
+  } else if (kind === "mapped" && !guide) {
+    explanation = L_("The map shows a possible vehicle entrance. Check the posted signs before entering.", "地圖顯示可能嘅車輛入口。駛入前請留意現場指示。");
+  }
+  return `<div class="entrance-info" data-entrance-confidence="${kind}">
+    ${title ? `<p><strong>${esc(title)}</strong>${guide ? ` · ${esc(T_(guide.street))}` : ""}</p>` : ""}
+    <p class="note">${esc(explanation)}</p>
+    ${guide && !C.isEmptyLT(guide.note) ? `<p class="note">${esc(T_(guide.note))}</p>` : ""}
+    ${!guide && kind === "mapped" && C.hasEntrance(cp) && !C.isEmptyLT(cp.entrance.note) ? `<p class="note">${esc(T_(cp.entrance.note))}</p>` : ""}
+    ${guide?.clearance != null ? `<p class="note">${esc(L_(`Entrance clearance ${guide.clearance} m`, `入口限高 ${guide.clearance} 米`))}</p>` : ""}
+    ${guide ? `<p class="note"><a href="${esc(guide.sourceURL)}" target="_blank" rel="noopener noreferrer">${esc(L_("Entrance source", "入口資料來源"))}</a> · ${esc(L_(`Checked ${guide.checkedOn}`, `核對日期 ${guide.checkedOn}`))}</p>`
+      : kind === "mapped" ? `<p class="note">${esc(T_(C.SOURCE_ATTRIBUTION[cp.entrance.source]))}</p>` : ""}
+    ${guide && C.factsStale(guide.checkedOn, S.now) ? `<p class="note">${esc(L_("Entrance last checked over six months ago. Confirm before driving.", "入口資料上次核對已逾六個月。出發前請先確認。"))}</p>` : ""}
+  </div>`;
+}
+
+function detailAvailabilityHTML(r) {
+  const { cp } = r;
+  const type = vehicle()?.type || "privateCar";
+  const ev = C.evAvailability?.(cp, type, r.reading, S.now);
+  const types = C.VEHICLE_TYPES.filter(k => r.rec.vac?.[k] || (cp.capacity?.[k]?.total ?? 0) > 0);
+  const vehicles = types.map(k => {
+    const reading = r.rec.vac?.[k];
+    const cap = cp.capacity?.[k]?.total;
+    const total = cap ? `<small style="color:var(--ink-soft)">${esc(L_(`of ${cap}`, `／${cap}`))}</small>` : "";
+    return `<div class="dl"><div><dt>${esc(T_(C.VEHICLE_NAME[k]))}</dt><dd style="display:flex;justify-content:flex-end;align-items:center;gap:10px">${total}${badge({ level: C.level(reading, S.now), reading })}</dd></div></div>`;
+  }).join("") || (C.isInfoOnly(cp) ? "" : `<p class="note">${esc(L_("No live vacancy feed for this car park.", "呢個停車場冇即時空位資料。"))}</p>`);
+  if (!ev) return vehicles;
+  const age = C.evAgeText(ev, S.now, S.lang);
+  return vehicles + `<div data-ev-details>
+    <h4>⚡ ${esc(L_("EV parking", "電動車泊位"))} · ${esc(T_(C.VEHICLE_NAME[type]))}</h4>
+    <dl class="dl">
+      <div><dt>${esc(L_("Listed bays", "列出泊位"))}</dt><dd data-ev-bays>${esc(ev.bays ?? L_("Not reported", "未有資料"))}</dd></div>
+      <div><dt>${esc(L_("Vacant bays", "空置泊位"))}</dt><dd><b data-ev-free>${esc(ev.free ?? L_("Unknown", "不詳"))}</b>${age ? `<small data-ev-age class="fresh ${ev.fresh}"> · ${esc(age)}</small>` : ""}</dd></div>
+      <div><dt>${esc(L_("Charger", "充電器"))}</dt><dd data-ev-charger>${esc(ev.chargerListed ? L_("Listed", "已列出") : L_("Not listed", "未列出"))}</dd></div>
+    </dl>
+    <p class="note" data-ev-status>${esc(T_(C.CHARGER_STATUS_NOTE))}</p>
+  </div>`;
+}
+
+function detailOpenStatus(r) {
+  if (r.isOpen === true) return L_("Open now", "開放中");
+  if (r.isOpen === false) return L_("Closed now", "已關閉");
+  return L_("Hours not confirmed", "開放時間未確認");
+}
+
+function updateDetailAvailability() {
+  const sheet = $("sheet"), r = sheetFor && rec(sheetFor);
+  if (!r || sheet.hidden) return;
+  const focused = document.activeElement, scroll = sheet.scrollTop;
+  const focusedAlternative = focused.closest("[data-detail-alternatives]") && (focused.dataset.cp || focused.dataset.nav);
+  const tripFocus = tripControls(sheet.querySelector("[data-detail-trip]")).indexOf(focused);
+  const parts = [
+    ["freshness", freshHTML(r)],
+    ["badge", badge(r, true)],
+    ["availability", detailAvailabilityHTML(r)],
+    ["alternatives", detailAlternativesHTML(r)],
+    ["open-status", esc(detailOpenStatus(r))],
+    ["trip", detailTripHTML(r.cp)],
+  ];
+  for (const [key, html] of parts) {
+    const element = sheet.querySelector(`[data-detail-${key}]`);
+    if (element && element.innerHTML !== html) element.innerHTML = html;
+  }
+  if (focusedAlternative && !focused.isConnected) {
+    const attr = focused.dataset.nav ? "data-nav" : "data-cp";
+    const replacement = sheet.querySelector(`[data-detail-alternatives] [${attr}="${CSS.escape(focusedAlternative)}"]`);
+    (replacement || sheet.querySelector("[data-close]")).focus({ preventScroll: true });
+  } else if (tripFocus >= 0 && !focused.isConnected) {
+    const replacement = tripControls(sheet.querySelector("[data-detail-trip]"))[tripFocus];
+    (replacement || sheet.querySelector("[data-close]")).focus({ preventScroll: true });
+  }
+  sheet.scrollTop = scroll;
+}
+
 function openDetail(id) {
   const r = rec(id); if (!r) return;
+  if (miniMap) { miniMap.remove(); miniMap = null; }
   sheetFor = id;
   if (chartFor !== id) { chartFor = id; chartDay = null; chartHour = null; }   // each car park opens on today
   const cp = r.cp, v = vehicle(), fav = S.favs.some(f => f.id === id);
   const other = (lt) => { const a = S.lang === "en" ? lt.tc : lt.en; return a && a !== T_(lt) ? `<p class="sub">${esc(a)}</p>` : ""; };
-  const alts = (r.level === "full" || r.level === "unknown") ? alternatives(id) : [];
-  const types = C.VEHICLE_TYPES.filter(k => r.rec.vac?.[k] || (cp.capacity?.[k]?.total ?? 0) > 0);
   const fee = cp.fees?.[v?.type || "privateCar"] || cp.fees?.privateCar;
   const facts = [];
-  facts.push([L_("Status", "狀態"), r.isOpen === true ? L_("Open now", "開放中") : r.isOpen === false ? L_("Closed now", "已關閉") : L_("Hours not confirmed", "開放時間未確認")]);
+  facts.push([L_("Status", "狀態"), `<span data-detail-open-status>${esc(detailOpenStatus(r))}</span>`, true]);
   if (cp.openingHours.length) facts.push([L_("Hours", "開放時間"), cp.openingHours.map(w => C.windowText(w, S.lang)).join("\n")]);
   if (cp.operatorName) facts.push([L_("Operator", "營運商"), T_(cp.operatorName)]);
   facts.push([L_("Height limit", "限高"), cp.kind === "onStreetMeter" ? L_("On-street, no height limit", "路邊，冇高度限制") : C.heightText(cp.height, S.lang) + (cp.height.note ? "\n" + cp.height.note : "")]);
@@ -734,23 +1183,20 @@ function openDetail(id) {
   if (cp.contact) facts.push([L_("Phone", "電話"), `<a href="tel:${esc(cp.contact.replace(/[^0-9+]/g, ""))}">${esc(cp.contact)}</a>`, true]);
   if (cp.website) facts.push([L_("Website", "網站"), `<a href="${esc(cp.website)}" target="_blank" rel="noopener">${esc(cp.website.replace(/^https?:\/\//, "").split("/")[0])}</a>`, true]);
   const adv = v ? C.sizeAdvice(v, S.lang) : null;
-  const navLabel = cp.kind === "onStreetMeter" ? L_("Navigate to the bays", "導航去咪錶位") : C.hasEntrance(cp) ? L_("Navigate to Entrance", "導航去入口") : L_("Navigate (location approximate)", "導航（位置為約略）");
 
   $("sheet").innerHTML = `
     <div class="sheet-head"><span class="grab"></span><button class="quiet" data-close>${esc(L_("Close", "關閉"))}</button><h2>${esc(T_(cp.name))}</h2><button class="quiet" data-share="${esc(id)}">⇪</button></div>
     <div class="card-top"><div class="card-name"><h1>${esc(T_(cp.name))}</h1>${other(cp.name)}<p class="sub">${esc(T_(cp.address))}</p>${other(cp.address)}
-      <div class="meta">${freshHTML(r)}${r.dist != null ? `<span>➤ ${esc(C.fmtDist(r.dist, S.lang))} · ${esc(L_("straight line", "直線"))}</span>` : ""}</div></div>${badge(r, true)}</div>
+      <div class="meta"><span data-detail-freshness>${freshHTML(r)}</span>${r.dist != null ? `<span>➤ ${esc(C.fmtDist(r.dist, S.lang))} · ${esc(L_("straight line", "直線"))}</span>` : ""}</div></div><div data-detail-badge>${badge(r, true)}</div></div>
     <div style="height:12px"></div>
-    <button class="primary" data-nav="${esc(id)}">➤ ${esc(navLabel)}</button>
+    <button class="primary" data-nav="${esc(id)}">➤ ${esc(navLabel(cp))}</button>
     <div class="row2" style="margin-top:8px"><button class="secondary" data-fav="${esc(id)}" aria-pressed="${fav}">${fav ? "★ " + esc(L_("Saved", "已儲存")) : "☆ " + esc(L_("Save", "儲存"))}</button><button class="secondary" data-park="${esc(id)}">Ⓟ ${esc(L_("I parked here", "我泊咗喺度"))}</button></div>
     <p style="text-align:center;margin:10px 0 0"><button data-report="${esc(id)}" style="color:var(--accent);font-weight:600;min-height:40px">⚑ ${esc(L_("Report an issue", "報告問題"))}</button></p>
-    ${alts.length ? `<div class="sect"><span>${esc(r.level === "full" ? L_("This car park is full. Nearby alternatives:", "呢個停車場爆滿，附近另有：") : L_("No live data here. Nearby with spaces:", "呢度冇即時資料，附近有位嘅："))}</span></div>${alts.map(a => cardHTML(a)).join("")}` : ""}
+    <div data-detail-alternatives>${detailAlternativesHTML(r)}</div>
     <div class="section"><h3>🚗 ${esc(L_("Availability by vehicle", "各類車位空置"))}</h3>
       ${C.isInfoOnly(cp) ? `<p class="note">${esc(L_("This operator does not publish live availability. The location and facts here come from OpenStreetMap and the operator's own page; check signage on arrival.", "呢個營運商冇公開即時空位。位置同資料來自 OpenStreetMap 及營運商網頁，到場請留意指示牌。"))}</p>${cp.infoNote ? `<p class="note">${esc(T_(cp.infoNote))}</p>` : ""}` : ""}
-      ${!C.isInfoOnly(cp) && !types.length ? `<p class="note">${esc(L_("No live vacancy feed for this car park.", "呢個停車場冇即時空位資料。"))}</p>` : ""}
       ${cp.kind === "onStreetMeter" ? `<p class="note">${esc(L_(`${cp.bayCount} metered bays along this section. The count is bays whose sensor reports vacant; pay at the meter or by the HKeMeter app.`, `呢段路共 ${cp.bayCount} 個咪錶位。數字係感應器報「吉」嘅泊位數，可喺咪錶或 HKeMeter app 付款。`))}</p>` : ""}
-      ${types.map(k => { const rd = r.rec.vac?.[k]; const rr = { level: C.level(rd, S.now), reading: rd }; const cap = cp.capacity?.[k]?.total;
-        return `<div class="dl"><div><dt>${esc(T_(C.VEHICLE_NAME[k]))}</dt><dd style="display:flex;justify-content:flex-end;align-items:center;gap:10px">${cap ? `<small style="color:var(--ink-soft)">${esc(L_(`of ${cap}`, `／${cap}`))}</small>` : ""}${badge(rr)}</dd></div></div>`; }).join("")}
+      <div data-detail-availability>${detailAvailabilityHTML(r)}</div>
     </div>
     ${(() => { const p = pat(id), v = C.patternVerdict(p);
       // Only car parks the hourly history records (those with a live feed) get the section.
@@ -769,27 +1215,25 @@ function openDetail(id) {
         ${r.supports === false ? `<p class="note" style="color:var(--warn)">${esc(L_("No spaces listed for this vehicle type.", "未列出呢類車嘅車位。"))}</p>` : ""}`
         : `<p class="note">${esc(L_("Add a vehicle profile to check height and spaces for your vehicle type.", "加入車輛資料就可以核對限高同車位類別。"))}</p><p>${esc(C.heightText(cp.height, S.lang))}</p>`}
     </div>
-    <div class="section"><h3>⤵ ${esc(L_("Entrance", "入口"))}</h3><div class="minimap" id="minimap"></div>
-      ${cp.kind === "onStreetMeter" ? `<p class="note">${esc(L_("On-street bays. The pin is the middle of the section; bays run along the kerb.", "路邊泊位。圖釘係路段中間，泊位沿路邊分佈。"))}</p>`
-        : cp.entrance ? `<p class="note">${cp.entrance.lat.toFixed(5)}, ${cp.entrance.lng.toFixed(5)}${cp.entrance.note && !C.isEmptyLT(cp.entrance.note) ? " · " + esc(T_(cp.entrance.note)) : ""}<br>${esc(L_("Entrance from: ", "入口資料來源："))}${esc(T_(C.SOURCE_ATTRIBUTION[cp.entrance.source]))}</p>`
-        : `<p class="note">📍 ${esc(L_("Location approximate. The feed gives the building position, not the vehicle entrance.", "位置為約略。資料只有建築物位置，並非車輛入口。"))}</p>`}
+    <div class="section"><h3>⤵ ${esc(L_("Entrance", "入口"))}</h3>${entranceDetailsHTML(cp)}<div class="minimap" id="minimap"></div>
     </div>
     <div class="section"><h3>ⓘ ${esc(L_("Details", "詳細"))}</h3><dl class="dl">${facts.map(([k, val, html]) => `<div><dt>${esc(k)}</dt><dd>${html ? val : esc(val)}</dd></div>`).join("")}</dl>
       ${cp.photoURL ? `<img src="${esc(cp.photoURL)}" alt="" loading="lazy" style="width:100%;height:140px;object-fit:cover;border-radius:10px;margin-top:10px">` : ""}</div>
-    <div class="section"><h3>$ ${esc(L_("Fees", "收費"))}</h3>${stayTableHTML(cp)}${feesHTML(fee)}<p class="note">${esc(L_("Fees vary and change. Confirm at the entrance before parking.", "收費或有變動，泊車前請以入口標示為準。"))}</p></div>
+    <div class="section"><h3>$ ${esc(L_("Fees", "收費"))}</h3><div data-detail-trip>${detailTripHTML(cp)}</div>${stayTableHTML(cp)}${feesHTML(fee)}<p class="note">${esc(L_("Fees vary and change. Confirm at the entrance before parking.", "收費或有變動，泊車前請以入口標示為準。"))}</p></div>
     <div class="section"><h3>✓ ${esc(L_("Data sources", "資料來源"))}</h3>${cp.sources.map(s => `<p class="note">${C.providesLive(s) ? "●" : "📄"} ${esc(T_(C.SOURCE_ATTRIBUTION[s] || C.lt(s, s)))}</p>`).join("")}
       ${cp.factsProvenance ? `<p class="note">${esc(L_("Height, fees and hours as published by ", "限高、收費及時間由 "))}${esc(T_(cp.factsProvenance.publisher))}${cp.factsProvenance.checkedOn ? esc(L_(`, checked ${cp.factsProvenance.checkedOn}`, `公佈，核對日期 ${cp.factsProvenance.checkedOn}`)) : ""}${C.factsStale(cp.factsProvenance.checkedOn, S.now) ? `<span style="color:var(--warn)"> ⚠ ${esc(L_("checked over 6 months ago, verify on site", "核對已超過六個月，請以現場為準"))}</span>` : ""}${cp.factsProvenance.sourceURL ? ` · <a href="${esc(cp.factsProvenance.sourceURL)}" target="_blank" rel="noopener">${esc(new URL(cp.factsProvenance.sourceURL).hostname)}</a>` : ""}</p>` : ""}
       ${cp.isEnriched ? `<p class="note">${esc(L_("Live availability, fees and facilities are operator-provided through the government feed.", "空位、收費同設施由營運商經政府平台提供。"))}</p>` : ""}</div>`;
   $("sheet").hidden = false; requestAnimationFrame(() => { $("sheet").classList.add("on"); $("scrim").classList.add("on"); }); focusSheet();
   $("sheet").scrollTop = 0;
   showDayChart(id);
+  const mapElement = $("minimap");
   setTimeout(() => {
-    if (miniMap) { miniMap.remove(); miniMap = null; }
+    if (sheetFor !== id || !mapElement.isConnected || miniMap) return;
     const p = C.navPoint(cp);
-    miniMap = L.map("minimap", { zoomControl: false, attributionControl: true, dragging: false, scrollWheelZoom: false, touchZoom: false, doubleClickZoom: false }).setView([p.lat, p.lng], 17);
+    miniMap = L.map(mapElement, { zoomControl: false, attributionControl: true, dragging: false, scrollWheelZoom: false, touchZoom: false, doubleClickZoom: false }).setView([p.lat, p.lng], 17);
     miniMap.attributionControl.setPrefix(false); addBaseLayers(miniMap);
     L.circleMarker([cp.lat, cp.lng], { radius: 7, color: "#fff", weight: 2, fillColor: "#6b7379", fillOpacity: 1 }).addTo(miniMap);
-    if (cp.entrance) L.circleMarker([cp.entrance.lat, cp.entrance.lng], { radius: 8, color: "#fff", weight: 2, fillColor: "#1f70eb", fillOpacity: 1 }).addTo(miniMap);
+    if (cp.entrance && C.hasEntrance(cp)) L.circleMarker([p.lat, p.lng], { radius: 8, color: "#fff", weight: 2, fillColor: "#1f70eb", fillOpacity: 1 }).addTo(miniMap);
   }, 60);
   location.hash = "#cp/" + encodeURIComponent(id);
 }
@@ -811,7 +1255,20 @@ function feesHTML(fee) {
   if (fee.note) h += `<p class="details-text" style="font-size:14px">${esc(fee.note)}</p>`;
   return h;
 }
-function closeSheet() { $("sheet").classList.remove("on"); $("scrim").classList.remove("on"); setTimeout(() => { $("sheet").hidden = true; if (miniMap) { miniMap.remove(); miniMap = null; } }, 220); sheetFor = null; if (sheetOpener && document.contains(sheetOpener)) sheetOpener.focus({ preventScroll: true }); sheetOpener = null; if (location.hash.startsWith("#cp/")) history.replaceState(null, "", "#" + S.tab); }
+function closeSheet() {
+  const sheet = $("sheet"), closing = sheet.firstElementChild;
+  sheet.classList.remove("on"); $("scrim").classList.remove("on");
+  setTimeout(() => {
+    // A second tap can open another detail before the exit animation ends.
+    if (sheet.firstElementChild !== closing) return;
+    sheet.hidden = true;
+    if (miniMap) { miniMap.remove(); miniMap = null; }
+  }, 220);
+  sheetFor = null;
+  if (sheetOpener && document.contains(sheetOpener)) sheetOpener.focus({ preventScroll: true });
+  sheetOpener = null;
+  if (location.hash.startsWith("#cp/")) history.replaceState(null, "", "#" + S.tab);
+}
 
 // ---------------------------------------------------------- actions ------
 function navigateTo(id) {
@@ -821,6 +1278,17 @@ function navigateTo(id) {
     : S.navApp === "waze" ? `https://waze.com/ul?ll=${p.lat},${p.lng}&navigate=yes`
     : `https://maps.apple.com/?daddr=${p.lat},${p.lng}&dirflg=d&q=${encodeURIComponent(name)}`;
   window.open(url, "_blank", "noopener");
+}
+
+function navigateToParkingOption(id) {
+  rerank();
+  const r = rec(id);
+  if (!r || !C.isParkingOption?.(r, planningFilter())) {
+    render();
+    toast(L_("Parking availability changed. Check the updated options.", "空位資料有變。請睇更新咗嘅選擇。"));
+    return;
+  }
+  navigateTo(id);
 }
 function noteVisit(id) { const v = S.visits[id] || { n: 0, lastAt: null }; S.visits[id] = { n: v.n + 1, lastAt: Date.now() }; save("visits"); }
 const visitCount = (id) => S.visits[id]?.n || 0;
@@ -837,25 +1305,152 @@ async function checkArrival() {
   const me = S.fixed || (S.geo.status === "ok" ? S.geo.pos : null), r = rec(h.id); if (!me || !r) return;
   if (C.distM(me, C.navPoint(r.cp)) > HEADING_RADIUS_M) return;
   arrivalAsked = true; clearHeading();
-  const v = await dialog({ title: L_("Did you park here?", "泊咗喺度？"), text: T_(r.cp.name),
-    fields: [{ id: "floor", label: L_("Floor / zone / spot (optional)", "樓層／區域／車位（可選）"), placeholder: L_("e.g. P2 · B12", "例如 P2 · B12") },
-      { id: "hrs", label: L_("Remind me before paid time ends", "收費時間完結前提醒"), type: "select", value: "0", options: [["0", L_("No reminder", "唔提醒")], ["1", L_("After 1 hour", "1 小時後")], ["2", L_("After 2 hours", "2 小時後")], ["3", L_("After 3 hours", "3 小時後")], ["4", L_("After 4 hours", "4 小時後")], ["8", L_("After 8 hours", "8 小時後")]] }],
-    ok: L_("Yes, start timer", "係，開始計時"), cancel: L_("Not here", "唔喺度") });
-  if (!v) return;
-  startSession(h.id, v.floor.trim(), parseFloat(v.hrs) || 0); setTab("saved");
+  await parkingDialog(h.id, "arrival");
 }
 let arrivalAsked = false;
 function noteRecent(cp) { S.recents = [{ id: cp.id, name: cp.name, at: Date.now() }, ...S.recents.filter(x => x.id !== cp.id)].slice(0, 20); save("recents"); }
 function toggleFav(id) { const r = rec(id); if (!r) return; if (S.favs.some(f => f.id === id)) { S.favs = S.favs.filter(f => f.id !== id); toast(L_("Removed from saved", "已由常用移除")); } else { S.favs.push({ id, name: r.cp.name, pinned: false, watch: false, at: Date.now() }); toast(L_("Saved", "已加入常用")); } save("favs"); }
 async function shareCP(id) { const r = rec(id); if (!r) return; const p = C.navPoint(r.cp); const text = `${T_(r.cp.name)}\n${T_(r.cp.address)}\nhttps://maps.apple.com/?daddr=${p.lat},${p.lng}&dirflg=d`;
   if (navigator.share) { try { await navigator.share({ title: T_(r.cp.name), text }); } catch {} } else { try { await navigator.clipboard.writeText(text); toast(L_("Copied", "已複製")); } catch {} } }
-let reminderTimer = null;
-function startSession(id, floor, reminderHours) {
-  const r = rec(id); if (!r) return;
-  S.session = { id, name: r.cp.name, lat: r.cp.lat, lng: r.cp.lng, startedAt: Date.now(), floor: floor || null, reminderAt: reminderHours > 0 ? Date.now() + reminderHours * 3600e3 - 600e3 : null };
-  save("session"); noteRecent(r.cp); noteVisit(id); clearHeading(); scheduleReminder(); toast(L_("Parking session started", "已開始泊車紀錄"));
+let reminderTimer = null, savingSession = false;
+// A second tab can replace the session while a dialog is open. Serialize the
+// localStorage + IndexedDB changes and reject stale confirmations.
+let persistedSession = JSON.stringify(S.session);
+const sessionLock = fn => navigator.locks?.request ? navigator.locks.request("carparkhk-session", fn) : fn();
+function persistSession(session) {
+  if (!LS.set("session", session)) return false;
+  persistedSession = JSON.stringify(session);
+  return true;
 }
-function endSession() { if (S.session) { S.lastSession = { ...S.session, endedAt: Date.now() }; save("lastSession"); } S.session = null; save("session"); clearTimeout(reminderTimer); }
+function syncParkingSession() {
+  const current = LS.get("session", null);
+  if (JSON.stringify(current) === persistedSession) return false;
+  persistedSession = JSON.stringify(current);
+  S.session = current;
+  S.lastSession = LS.get("lastSession", null);
+  scheduleReminder();
+  if (S.tab === "saved") renderSaved();
+  return true;
+}
+window.addEventListener("storage", e => {
+  if (e.key === "chk_session" || e.key === null) sessionLock(syncParkingSession);
+});
+async function changeParkingSession(expected, change) {
+  if (savingSession) return;
+  savingSession = true;
+  try {
+    await sessionLock(async () => {
+      if (syncParkingSession() || S.session !== expected) {
+        toast(L_("Parking changed in another tab. Check Saved.", "另一分頁已修改泊車紀錄，請查看已儲存。"));
+        return;
+      }
+      await change();
+    });
+  } finally { savingSession = false; }
+}
+
+// Decode and re-encode locally. The saved JPEG carries no original file name,
+// GPS coordinates or other camera metadata. Only the active session has a photo.
+async function parkingPhoto(file) {
+  if (file.size > 20 * 1024 * 1024 || !/^image\/(jpeg|png|webp|heic|heif)$/.test(file.type)) return null;
+  const src = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = src;
+    await img.decode();
+    const scale = Math.min(1, 1280 / Math.max(img.naturalWidth, img.naturalHeight));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+    return await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.82));
+  } catch { return null; }
+  finally { URL.revokeObjectURL(src); }
+}
+
+async function removeParkingPhoto() {
+  if (!S.session?.hasPhoto) return true;
+  if (!await IDB.removePhoto(S.session.startedAt)) {
+    toast(L_("Could not delete the photo. Check browser storage and retry.", "未能刪除相片，請檢查瀏覽器儲存設定後再試。"));
+    return false;
+  }
+  S.session.hasPhoto = false;
+  persistSession(S.session);
+  return true;
+}
+
+async function parkingDialog(id, mode = "start") {
+  if (savingSession) return;
+  const editing = mode === "edit", arrival = mode === "arrival";
+  const old = S.session, cp = rec(id)?.cp;
+  if (editing ? !old : !cp) return;
+  const fields = [
+    { id: "floor", label: L_("Floor or zone", "樓層或區域"), value: editing ? old.floor : "", placeholder: "P2" },
+    { id: "bay", label: L_("Bay number", "車位號碼"), value: editing ? old.bay : "", placeholder: "B12" },
+    { id: "entrance", label: L_("Entrance or landmark", "入口或地標"), value: editing ? old.entrance : "", placeholder: L_("Blue lift near exit A", "A 出口旁藍色升降機") },
+    { id: "photo", type: "file", label: editing && old.hasPhoto ? L_("Replace photo (optional)", "更換相片（可選）") : L_("Parking photo (optional)", "泊車相片（可選）") },
+  ];
+  if (!editing) fields.push({
+    id: "hrs", label: L_("Remind me 10 min before paid time ends", "收費時間完結前 10 分鐘提醒"),
+    type: "select", value: "0", options: [["0", L_("No reminder", "唔提醒")], ...[1, 2, 3, 4, 8].map(n =>
+      [String(n), L_(`${n} hour${n === 1 ? "" : "s"} paid`, `已付 ${n} 小時`)])],
+  });
+  const replacing = old && !editing;
+  const v = await dialog({
+    title: editing ? L_("Edit parking spot", "修改泊車位置") : replacing ? L_("Replace active session?", "取代現有泊車紀錄？")
+      : arrival ? L_("Did you park here?", "泊咗喺度？") : L_("I parked here", "我泊咗喺度"),
+    text: [T_(editing ? old.name : cp.name) + L_(".", "。"),
+      replacing && L_("Starting over clears the current spot and photo.", "重新開始會清除現有位置同相片。"),
+      L_("Optional details stay on this device until you end parking.", "以下資料可留空，只會存喺呢部機，結束泊車時清除。"),
+      !editing && L_("Reminders work only while the app is open.", "只限 app 開啟時提醒。")].filter(Boolean).join(" "),
+    fields, ok: editing ? L_("Save", "儲存") : replacing ? L_("Replace", "取代") : L_("Start", "開始"),
+    cancel: arrival ? L_("Not here", "唔喺度") : undefined, danger: !!replacing,
+  });
+  if (!v) return;
+  await changeParkingSession(old, async () => {
+    const startedAt = Date.now();
+    if (replacing && !await removeParkingPhoto()) return;
+    if (!editing) {
+      const type = vehicle()?.type || "privateCar";
+      // Pin the entry rates so a later feed or vehicle change does not reprice a stay.
+      const fee = type === "privateCar" && cp.fees?.privateCar;
+      S.session = { id, name: cp.name, lat: cp.lat, lng: cp.lng, startedAt, vehicleType: type,
+        rateCard: fee ? { fees: { privateCar: fee }, sources: cp.sources } : null,
+        reminderAt: Number(v.hrs) > 0 ? startedAt + Number(v.hrs) * 3600e3 - 600e3 : null };
+      clearHeading(); scheduleReminder(); noteRecent(cp); noteVisit(id);
+    }
+    const s = S.session;
+    s.floor = v.floor.trim().slice(0, 80);
+    s.bay = v.bay.trim().slice(0, 80);
+    s.entrance = v.entrance.trim().slice(0, 240);
+    s.revision = (s.revision || 0) + 1;
+    const saved = persistSession(s);
+    let message = editing ? L_("Parking spot updated", "已更新泊車位置") : L_("Parking session started", "已開始泊車紀錄");
+    if (!saved) message = L_("Session only in this tab. Check browser storage.", "本次泊車紀錄只喺呢個分頁保留，請檢查儲存設定。");
+    else if (v.photo) {
+      const blob = await parkingPhoto(v.photo);
+      // Reserve the reference first. A quota failure must not leave a photo
+      // outside the session's delete path. A failed replacement keeps the old one.
+      const linked = blob && (s.hasPhoto || persistSession({ ...s, hasPhoto: true }));
+      if (linked && await IDB.set("parkingPhoto", { startedAt: s.startedAt, blob })) s.hasPhoto = true;
+      else {
+        if (linked && !s.hasPhoto) persistSession(s);
+        message = L_("Could not save parking photo. Try a smaller JPEG or check browser storage.", "未能儲存泊車相片，請試用較細嘅 JPEG 或檢查瀏覽器儲存設定。");
+      }
+    }
+    if (!$("sheet").hidden) closeSheet();
+    setTab("saved");
+    toast(message);
+  });
+}
+
+async function endSession() {
+  if (!S.session || !await removeParkingPhoto()) return;
+  const { id, name, startedAt } = S.session;
+  S.lastSession = { id, name, startedAt, endedAt: Date.now() };
+  S.session = null; persistSession(null); save("lastSession");
+  clearTimeout(reminderTimer);
+}
 function scheduleReminder() {
   clearTimeout(reminderTimer); if (!S.session?.reminderAt) return;
   const fire = () => { const n = T_(S.session.name); toast(L_(`Parking at ${n} ends soon`, `${n} 嘅泊車時段快完`)); if ("Notification" in window && Notification.permission === "granted") new Notification(L_("Parking time is nearly up", "泊車時間快到"), { body: n }); };
@@ -868,55 +1463,194 @@ function checkWatches() {
   save("favs");
 }
 
+// ------------------------------------------------------ MTR transfers ----
+function stationPanelHTML() {
+  const station = activeStation();
+  if (!station) return `<button class="secondary" id="open-stations">🚆 ${esc(L_("Park near an MTR station", "港鐵站附近泊車轉乘"))}</button>`;
+  const options = stationParking(S.ranked, planningFilter());
+  const listed = station.carParkId && S.ranked.find(r =>
+    r.id === station.carParkId || r.cp.altIds?.includes(station.carParkId));
+  const unavailable = listed && (listed.level === "full" || listed.level === "unknown");
+  const row = r => {
+    const { cp, reading } = r, walk = stationWalk(cp, station, S.navApp);
+    const price = r.estHourly == null || !r.hasVehicleRate ? L_("Rate unknown", "收費不詳") : fmtHourly(r.estHourly, r.hourlyIsEstimate);
+    const spaces = reading?.count == null ? L_("Spaces available", "有位") : L_(`${reading.count} ${reading.count === 1 ? "space" : "spaces"}`, `${reading.count} 個位`);
+    const distance = r.dist < 10 ? L_("<10 m", "少於 10 米") : C.fmtDist(r.dist, S.lang);
+    return `<div class="station-option">
+      <button data-cp="${esc(cp.id)}">${esc(T_(cp.name))}</button>
+      <div>${esc([distance, price, spaces].join(" · "))}</div>
+      <div class="station-links">${freshHTML(r)}
+        ${walk ? `<a href="${esc(walk.url)}" target="_blank" rel="noopener noreferrer" aria-label="${esc(L_(`Walk from ${T_(cp.name)} to ${T_(station)} in ${walk.app}`, `由${T_(cp.name)}步行去${T_(station)} · ${walk.app}`))}">${esc(L_("Walk via", "步行路線 ·"))} ${walk.app}</a>` : ""}
+      </div>
+    </div>`;
+  };
+  const evidence = station.offer
+    ? `<a target="_blank" rel="noopener noreferrer" href="${esc(station.offer.source)}">${esc(L_("Olympian City", "奧海城"))}</a>
+       ${esc(L_(`listed a Park & Ride offer on ${station.offer.checkedOn}. Check current terms and eligible garages.`, `於 ${station.offer.checkedOn} 曾列出泊車轉乘優惠，請確認最新條款及適用停車場。`))}`
+    : `<a target="_blank" rel="noopener noreferrer" href="https://api.data.gov.hk/v1/carpark-info-vacancy?data=info&amp;lang=${S.lang === "en" ? "en_US" : "zh_TW"}&amp;carparkIds=${station.carParkId}">${esc(L_("Transport Department station car park record", "運輸署車站停車場紀錄"))}</a>`;
+  return `<section id="station-panel" class="section" aria-labelledby="station-title">
+    <div class="station-links"><h2 id="station-title">${esc(L_("Park & Ride", "港鐵泊車轉乘"))}</h2>
+      <button class="quiet" id="open-stations">${esc(L_("Change station", "轉車站"))}</button></div>
+    <p class="note">${esc(L_("Current reports within 1 km of the station. Approximate straight-line distances. Check pedestrian access and exits.", "車站 1 公里內嘅最新車位資料。直線距離只供參考，請確認行人通道同車站出入口。"))}</p>
+    ${unavailable ? `<p class="note">${esc(T_(listed.cp.name))} · ${esc(T_(C.LEVEL_LABEL[listed.level]))}</p>` : ""}
+    ${options.length ? options.map(row).join("") : `<p role="status">${esc(L_("No matching car parks with confirmed spaces nearby.", "附近冇符合篩選條件嘅已確認空位。"))}</p>`}
+    <p class="note">${esc(L_("Park & Ride discounts excluded.", "未計泊車轉乘優惠。"))} ${evidence}</p>
+  </section>`;
+}
+
 // ------------------------------------------------------------ search -----
-let searchMode = null; // 'dest' | {pick: fn}
-let suggestT = null, mapsResults = [];
+let searchMode = null; // 'dest' | 'station' | {pick: fn}
+// Approximate destination centres, not parking entrances. Kept with the shell
+// so a landmark is still selectable offline or while the feeds are loading.
+const LANDMARKS = [
+  ["Central", "中環", 22.2819, 114.1582, "Central Station", "中環站"],
+  ["Victoria Park", "維多利亞公園", 22.2822, 114.1892, "維園", "维多利亚公园", "维园"],
+  ["Hong Kong International Airport", "香港國際機場", 22.3158, 113.9366, "HKIA", "Airport", "機場"],
+  ["Mong Kok", "旺角", 22.3193, 114.1694, "Mong Kok Station", "旺角站"],
+  ["Tsim Sha Tsui", "尖沙咀", 22.2976, 114.1722, "TST", "尖沙嘴"],
+  ["Hong Kong West Kowloon Station", "香港西九龍站", 22.3049, 114.1648, "West Kowloon Station", "西九龍站", "高鐵站"],
+  ["Hong Kong Convention and Exhibition Centre", "香港會議展覽中心", 22.2830, 114.1731, "HKCEC", "會展"],
+  ["Kai Tak Sports Park", "啟德體育園", 22.3197, 114.2027, "Kai Tak Stadium", "啟德主場館"],
+];
+function localLandmarks(q) {
+  const key = C.normText(q);
+  if (key.length < 2) return [];
+  const places = LANDMARKS.filter(([en, tc, , , ...aliases]) =>
+    [en, tc, ...aliases].some(name => C.normText(name).startsWith(key)))
+    .map(([en, tc, lat, lng]) => ({ title: L_(en, tc), subtitle: L_(tc, en), coordinate: { lat, lng }, kind: "landmark" }));
+  return [...stationMatches(q, S.lang), ...places];
+}
+// Each edit replaces this object, even if the same text is re-entered. An
+// earlier response can never replace the list or change a button's target.
+let search = null;
+function updateSearch() {
+  const q = $("q").value.trim();
+  search = { q, landmarks: searchMode === "station" ? stationMatches(q, S.lang) : localLandmarks(q), places: [], status: "idle" };
+  renderSearchList();
+  $("q-list").scrollTop = 0;
+}
 function openSearch(mode = "dest") {
-  searchMode = mode; mapsResults = [];
+  searchMode = mode;
   const el = $("search"); el.classList.add("on");
-  el.innerHTML = `<div class="bar"><input id="q" type="search" placeholder="${esc(L_("Place, mall, district or car park", "地點、商場、地區或停車場"))}" autocomplete="off" enterkeyhint="search" aria-label="${esc(L_("Search", "搜尋"))}"><button class="quiet" id="q-cancel">${esc(L_("Cancel", "取消"))}</button></div><div class="list" id="q-list"></div>`;
-  renderSearchList(""); setTimeout(() => $("q").focus(), 50);
-  $("q").addEventListener("input", e => { const q = e.target.value; renderSearchList(q); clearTimeout(suggestT); if (q.trim().length >= 3) suggestT = setTimeout(() => placeSearch(q), 350); });
-  $("q").addEventListener("keydown", e => { if (e.key === "Enter") { const first = $("q-list").querySelector("[data-pick]"); if (first) first.click(); } });
+  el.innerHTML = `<div class="bar"><input id="q" type="search" maxlength="160" style="min-width:0" placeholder="${esc(L_("Place, mall, district or car park", "地點、商場、地區或停車場"))}" autocomplete="off" enterkeyhint="search" aria-label="${esc(L_("Search", "搜尋"))}"><button class="quiet" id="q-cancel">${esc(L_("Cancel", "取消"))}</button></div><div class="list" id="q-list"></div>`;
+  if (mode === "station") $("q").placeholder = L_("MTR station", "港鐵站");
+  updateSearch();
+  $("q").focus();
+  $("q").addEventListener("input", updateSearch);
+  $("q").addEventListener("keydown", e => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (mode === "station") {
+      if (search.landmarks.length === 1) $("q-list").querySelector("[data-pick]")?.click();
+    } else if (search.status === "idle" && S.online && search.q.length >= 2) placeSearch("als");
+    else if (search.status !== "loading") $("q-list").querySelector("[data-pick]")?.click();
+  });
   $("q-cancel").onclick = closeSearch;
 }
-function closeSearch() { $("search").classList.remove("on"); searchMode = null; }
-function renderSearchList(q) {
+function closeSearch() {
+  $("search").classList.remove("on");
+  $("search").replaceChildren();
+  searchMode = null;
+  search = null;
+}
+function renderSearchList() {
+  const { q, landmarks, places, status } = search;
   const list = $("q-list"); if (!list) return; const opt = (ic, title, sub, data) => `<button class="opt" ${data}><span class="ic">${ic}</span><span class="txt">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</span></button>`;
   let h = "";
-  if (!q.trim()) {
+  if (searchMode === "station") {
+    h += `<h2 class="sect">${esc(L_(`Choose a station · ${STATIONS.length} in this pilot`, `選擇港鐵站 · 試行涵蓋 ${STATIONS.length} 個車站`))}</h2>`;
+    if (!landmarks.length) h += `<p role="status">${esc(L_("No match. Clear the search to see the supported stations.", "未有相符車站。清除搜尋字眼即可查看支援嘅車站。"))}</p>`;
+    landmarks.forEach((m, i) => { h += opt("🚆", m.title, m.subtitle, `data-pick="landmark:${i}"`); });
+  } else if (!q.trim()) {
     h += opt("➤", L_("Current location", "而家位置"), "", `data-pick="current"`);
     for (const p of S.places) h += opt(p.role === "home" ? "🏠" : p.role === "work" ? "💼" : "★", p.label, "", `data-pick="place:${esc(p.id)}"`);
     if (S.searches.length) { h += `<div class="sect"><span>${esc(L_("Recent", "最近"))}</span></div>`; for (const s of S.searches) h += opt("⟲", s.title, s.subtitle, `data-pick="search:${esc(s.key)}"`); }
     h += `<div class="sect"><span>${esc(L_("Browse by district", "按地區瀏覽"))}</span></div>`;
     for (const [rid, rn] of Object.entries(C.REGIONS)) h += `<details><summary style="min-height:44px;display:flex;align-items:center;font-weight:600">${esc(T_(rn))}</summary>${C.DISTRICTS.filter(d => d.region === rid).map(d => opt("▢", T_(d.name), "", `data-pick="district:${d.id}"`)).join("")}</details>`;
   } else {
+    const hint = msg => `<p role="status" class="note">${esc(msg)}</p>`;
+    if (!S.online) h += hint(L_("Offline. Showing matches on this device.", "離線中，只顯示本機結果。"));
+    else if (q.length >= 2) {
+      if (status === "idle") h += `<button class="secondary" id="q-als">${esc(L_("Search HK addresses online", "網上搜尋香港地址"))}</button>`;
+      if (status === "loading") h += hint(L_("Looking up places…", "搜尋地點中…"));
+      if (status === "als-empty" || status === "als-error") {
+        h += hint(status === "als-empty" ? L_("No matching HK address.", "搵唔到相符嘅香港地址。") : L_("HK address lookup unavailable.", "香港地址搜尋暫時無法使用。"));
+        h += `<button class="secondary" id="q-osm">${esc(L_("Search OpenStreetMap instead", "改用 OpenStreetMap 搜尋"))}</button>
+          <p class="note">${esc(L_("Send public place names only. Avoid private addresses.", "只請搜尋公眾地點，切勿傳送私人地址。"))}</p>`;
+      }
+      if (status === "osm-empty") h += hint(L_("No matches on OpenStreetMap. Try another name.", "OpenStreetMap 搵唔到結果，試下其他名稱。"));
+      if (status === "osm-error") h += hint(L_("OpenStreetMap unavailable. Try again later.", "OpenStreetMap 暫時無法使用，請稍後再試。"));
+    }
+    if (places.length) {
+      const source = status === "osm" ? '<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors · ODbL</a>' : esc(L_("Hong Kong addresses", "香港地址"));
+      h += `<div class="sect"><span>${source}</span></div>`;
+      places.forEach((m, i) => { h += opt("📍", m.title, m.subtitle, `data-pick="maps:${i}"`); });
+    }
+    if (landmarks.length) {
+      h += `<div class="sect"><span>${esc(L_("Landmarks · approximate", "地標 · 大約位置"))}</span></div>`;
+      landmarks.forEach((m, i) => { h += opt(m.kind === "station" ? "🚆" : "📍", m.title, m.subtitle, `data-pick="landmark:${i}"`); });
+    }
     const ds = C.districtsMatching(q); if (ds.length) { h += `<div class="sect"><span>${esc(L_("Districts", "地區"))}</span></div>`; for (const d of ds) h += opt("▢", T_(d.name), T_(C.REGIONS[d.region]), `data-pick="district:${d.id}"`); }
     const cps = C.searchCarParks(q, S.carparks, 6); if (cps.length) { h += `<div class="sect"><span>${esc(L_("Car parks", "停車場"))}</span></div>`; for (const x of cps) h += opt("Ⓟ", T_(x.cp.name), T_(x.cp.address), `data-pick="cp:${esc(x.cp.id)}"`); }
-    if (mapsResults.length) { h += `<div class="sect"><span>${esc(L_("Places", "地點"))}</span></div>`; mapsResults.forEach((m, i) => { h += opt("📍", m.title, m.subtitle, `data-pick="maps:${i}"`); }); }
-    if (!ds.length && !cps.length && !mapsResults.length && q.length >= 2) h += `<p class="note">${esc(L_("No matches yet. Try a street, mall or district name.", "未有結果，試下街名、商場或者地區。"))}</p>`;
+    if (!ds.length && !cps.length && !landmarks.length && status === "idle") h += hint(L_("No local matches. Try a street, mall or district name.", "本機未有結果，試下街名、商場或者地區。"));
   }
   list.innerHTML = h;
+  if ($("q-als")) $("q-als").onclick = () => placeSearch("als");
+  if ($("q-osm")) $("q-osm").onclick = () => placeSearch("osm");
 }
-async function nominatim(q) {
-  const tries = [q, C.toTrad(q) + " 香港", q + " Hong Kong"];
-  for (const t of [...new Set(tries)]) {
-    try {
-      const j = await fetchJSON(`https://nominatim.openstreetmap.org/search?format=json&limit=5&countrycodes=hk&accept-language=${S.lang === "en" ? "en" : "zh-TW"}&q=${encodeURIComponent(t)}`, { headers: { Accept: "application/json" }, timeout: 6000, retries: 0 });
-      const res = (j || []).map(x => ({ title: (x.display_name || q).split(",")[0], subtitle: (x.display_name || "").split(",").slice(1, 3).join(",").trim(), coordinate: { lat: +x.lat, lng: +x.lon }, kind: "maps" })).filter(x => C.inHK(x.coordinate));
-      if (res.length) return res;
-    } catch {}
-  }
-  return [];
+// No remote autocomplete. Only explicit submissions leave the device. Keep
+// recent lookups (including misses) in memory, never in the diagnostics log.
+const placeCache = new Map();
+const lookupOptions = { headers: { Accept: "application/json" }, timeout: 6000, retries: 0, quiet: true, redirect: "error", credentials: "omit", referrerPolicy: "strict-origin" };
+let lastOSM = 0, osmQueue = Promise.resolve();
+async function nominatim(request) {
+  // Share only a timestamp across tabs. No automated retries or query variants.
+  const last = Math.max(lastOSM, Number(LS.get("osmSearchAt", 0)) || 0);
+  const wait = 1100 - Math.max(0, Date.now() - last);
+  if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
+  if (search !== request || !S.online) return [];
+  lastOSM = Date.now();
+  LS.set("osmSearchAt", lastOSM);
+  // A country-code filter misses HK results. Restrict the search geographically.
+  const { minLng, maxLat, maxLng, minLat } = C.HK;
+  const params = new URLSearchParams({ format: "json", limit: 5, bounded: 1, viewbox: [minLng, maxLat, maxLng, minLat].join(","),
+    "accept-language": S.lang === "en" ? "en" : "zh-TW", q: request.q });
+  const rows = await fetchJSON("https://nominatim.openstreetmap.org/search?" + params, lookupOptions);
+  return rows.map(x => {
+    const [title, ...details] = String(x?.display_name || "").split(",");
+    return { title: title.trim(), subtitle: details.slice(0, 2).join(",").trim(), coordinate: { lat: +x?.lat, lng: +x?.lon }, kind: "maps" };
+  }).filter(x => x.title && C.inHK(x.coordinate));
 }
-// Government Address Lookup Service first: free, Hong Kong only, knows every
-// building and estate by its Chinese and English name. OpenStreetMap's
-// Nominatim (a volunteer service with a strict rate limit) only as fallback.
-async function placeSearch(q) {
-  let res = [];
-  try { const j = await fetchJSON(`https://www.als.gov.hk/lookup?q=${encodeURIComponent(q)}&n=6`, { headers: { Accept: "application/json" }, timeout: 6000, retries: 0 }); res = C.alsPlaces(j, S.lang); } catch {}
-  if (!res.length) res = await nominatim(q);
-  if ($("q")?.value === q) { mapsResults = res; renderSearchList(q); }
+async function placeSearch(provider) {
+  const request = search;
+  if (!request || request.status === "loading" || !S.online) return;
+  const key = [provider, S.lang, request.q.toLowerCase()].join("|");
+  request.status = "loading";
+  renderSearchList();
+  try {
+    const cached = placeCache.get(key);
+    let places;
+    if (cached && Date.now() - cached.at < 600e3) places = cached.places;
+    else {
+      if (provider === "als") {
+        const json = await fetchJSON(`https://www.als.gov.hk/lookup?q=${encodeURIComponent(request.q)}&n=6`, lookupOptions);
+        places = C.alsPlaces(json, S.lang);
+      } else {
+        // Web Locks serialise across tabs where available. Always serialise
+        // within this page, even with storage disabled.
+        const run = () => nominatim(request);
+        const lookup = osmQueue.then(() => navigator.locks ? navigator.locks.request("chk-nominatim", run) : run());
+        osmQueue = lookup.catch(() => {});
+        places = await lookup;
+      }
+      if (search !== request) return;
+      if (placeCache.size >= 24) placeCache.delete(placeCache.keys().next().value);
+      placeCache.set(key, { at: Date.now(), places });
+    }
+    request.places = places;
+    request.status = places.length ? provider : provider + "-empty";
+  } catch { request.status = provider + "-error"; }
+  if (search === request) renderSearchList();
 }
 // Choosing a district in search filters to that district for that search only.
 // Going back to your own location, or searching somewhere else, must not leave
@@ -927,7 +1661,14 @@ function pickSearch(v) {
     if (!place.coordinate || !C.inHK(place.coordinate)) { dialog({ title: L_("Outside Hong Kong", "唔喺香港"), text: L_(`${place.title} is not in Hong Kong. This app covers Hong Kong car parks only.`, `${place.title}唔喺香港。呢個 app 只涵蓋香港停車場。`), okOnly: true }); return; }
     if (searchMode && searchMode.pick) { searchMode.pick(place); closeSearch(); return; }
     S.origin = { type: "place", place }; save("origin"); if (place.kind !== "district") dropDistrictFilter();
-    if (place.kind !== "district") { const key = place.title + "|" + (place.subtitle || ""); S.searches = [{ key, title: place.title, subtitle: place.subtitle || "", coordinate: place.coordinate, kind: place.kind }, ...S.searches.filter(s => s.key !== key)].slice(0, 8); save("searches"); }
+    if (place.kind !== "district") {
+      const key = place.kind === "station" ? "station:" + place.stationId : place.title + "|" + (place.subtitle || "");
+      S.searches = [{ key, title: place.title, subtitle: place.subtitle || "", coordinate: place.coordinate, kind: place.kind, stationId: place.stationId },
+        ...S.searches.filter(s => s.key !== key)].slice(0, 8);
+      save("searches");
+    }
+    // A previously opened Map may still be centred on a different station.
+    mapCentred = false;
     closeSearch(); rerank(); render(); if (S.tab === "map") mapCentreOn(place.coordinate);
   };
   if (v === "current") { S.origin = { type: "current" }; save("origin"); dropDistrictFilter(); S.onboarded = true; save("onboarded"); startGeo(); closeSearch(); rerank(); render(); return; }
@@ -936,8 +1677,12 @@ function pickSearch(v) {
   else if (kind === "district") { const d = C.districtById(rest); const pts = S.carparks.filter(c => c.district === rest); const c = pts.length ? { lat: pts.reduce((a, p) => a + p.lat, 0) / pts.length, lng: pts.reduce((a, p) => a + p.lng, 0) / pts.length } : C.HK.centre;
     if (!(searchMode && searchMode.pick)) { S.filter = { ...S.filter, districts: [rest], maxDistanceMetres: null }; save("filter"); } done({ title: T_(d.name), subtitle: T_(C.REGIONS[d.region]), coordinate: c, kind: "district" }); }
   else if (kind === "place") { const p = S.places.find(x => x.id === rest); if (p) done({ title: p.label, subtitle: "", coordinate: p.coordinate, kind: "saved" }); }
-  else if (kind === "search") { const s = S.searches.find(x => x.key === rest); if (s) done({ title: s.title, subtitle: s.subtitle, coordinate: s.coordinate, kind: s.kind || "recent" }); }
-  else if (kind === "maps") { const m = mapsResults[+rest]; if (m) done(m); }
+  else if (kind === "search") {
+    const s = S.searches.find(x => x.key === rest); if (!s) return;
+    const station = s.kind === "station" && STATIONS.find(x => x.id === s.stationId);
+    done(station ? stationPlace(station, S.lang) : { title: s.title, subtitle: s.subtitle, coordinate: s.coordinate, kind: s.kind || "recent" });
+  }
+  else if (kind === "maps" || kind === "landmark") { const m = (kind === "maps" ? search.places : search.landmarks)[+rest]; if (m) done(m); }
 }
 
 // --------------------------------------------------------------- map -----
@@ -980,21 +1725,77 @@ function renderMap() {
   ensureMap();
   $("map-top").innerHTML = `<button class="searchbox" id="map-search"><span aria-hidden="true">🔍</span><span class="${S.origin.type === "place" ? "val" : "ph"}">${esc(S.origin.type === "place" ? originLabel() : L_("Search destination", "搜尋目的地"))}</span><span class="loc" data-tab="find" role="button" aria-label="${esc(L_("Show list", "顯示清單"))}">☰</span></button>
     ${filtersHTML(false)}
-    <div class="status"><span>${esc(lastUpdatedText())}</span><span data-count></span></div>`;
+    <div class="status">${vacancyStatusHTML()}<span data-count></span></div>`;
   $("map-here").textContent = L_("Search this area", "喺呢區搵位");
   setTimeout(() => { map.invalidateSize(); const o = originPoint(); if (o && !mapCentred) mapCentreOn(o, 16); paintMarkers(); }, 50);
 }
 
 // ------------------------------------------------------------- saved -----
+function parkedSessionHTML(s) {
+  const time = ms => new Date(ms).toLocaleTimeString(S.lang === "en" ? "en-HK" : "zh-HK", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Hong_Kong" });
+  const details = [[L_("Floor / zone", "樓層／區域"), s.floor], [L_("Bay", "車位"), s.bay], [L_("Entrance", "入口"), s.entrance]];
+  return `<div class="card"><div class="sect" style="margin-top:0"><span class="accent">Ⓟ ${esc(L_("Parked now", "而家泊咗"))}</span></div><h2 style="margin:0 0 4px">${esc(T_(s.name))}</h2>
+    <p class="note">${esc(L_("Since", "由"))} ${time(s.startedAt)}${s.reminderAt ? " · 🔔 " + time(s.reminderAt) : ""}</p>
+    <div class="parking-summary">
+      <div><span>${esc(L_("Elapsed", "已停泊"))}</span><b class="timer" id="timer"></b></div>
+      <div><span>${esc(L_("Estimated cost", "估計收費"))}</span><b id="parking-cost"></b></div>
+    </div>
+    <p id="parking-next"></p>
+    <p class="note">${esc(L_("Check posted rates and paid time at the car park.", "請核對現場收費及已付時間。"))}</p>
+    <dl class="dl" data-parking-location>${details.filter(([, value]) => value).map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>
+    ${s.hasPhoto ? `<img id="parking-photo" alt="${esc(L_("My parking spot", "我嘅泊車位置"))}">` : ""}
+    <div class="row2">
+      <button class="secondary" data-act="editSession">${esc(L_("Edit spot & photo", "修改位置及相片"))}</button>
+      ${s.hasPhoto ? `<button class="secondary" data-act="removePhoto">${esc(L_("Remove photo", "移除相片"))}</button>` : ""}
+    </div>
+    <div class="row2" style="margin-top:8px"><a class="primary" href="https://maps.apple.com/?daddr=${esc(s.lat)},${esc(s.lng)}&dirflg=w" target="_blank" rel="noopener">🚶 ${esc(L_("Walk to car", "行返車位"))}</a><button class="secondary" data-act="endSession">■ ${esc(L_("End", "結束"))}</button></div>
+    <p style="margin:8px 0 0"><button data-cp="${esc(s.id)}" style="color:var(--accent);font-weight:600;min-height:40px">${esc(L_("Car park details", "停車場詳情"))}</button></p></div>`;
+}
+
+async function showParkingPhoto(s) {
+  const img = $("parking-photo");
+  const photo = await IDB.get("parkingPhoto");
+  if (!img?.isConnected) return;
+  if (photo?.startedAt !== s.startedAt || !(photo.blob instanceof Blob)) {
+    img.replaceWith(L_("Photo unavailable on this device.", "呢部機未能讀取相片。"));
+    return;
+  }
+  const src = URL.createObjectURL(photo.blob);
+  img.onload = img.onerror = () => URL.revokeObjectURL(src);
+  img.src = src;
+}
+
+function runParkingTimer(s) {
+  const cp = s.rateCard || rec(s.id)?.cp;
+  const price = amount => "HK$" + amount;
+  let minute, clockMinute, bill;
+  function update() {
+    if (S.tab !== "saved" || !S.session) { clearInterval(tick); return; }
+    const now = Date.now(), elapsed = Math.max(0, now - s.startedAt);
+    $("timer").textContent = fmtDur(elapsed);
+    // Reprice at elapsed-minute boundaries and when a meter's clock changes.
+    if (minute !== Math.floor(elapsed / 60000) || clockMinute !== Math.floor(now / 60000)) {
+      minute = Math.floor(elapsed / 60000);
+      clockMinute = Math.floor(now / 60000);
+      bill = (s.vehicleType || vehicle()?.type || "privateCar") === "privateCar" && C.parkingBill?.(cp, s.startedAt, now, S.holidays);
+      $("parking-cost").textContent = bill && !bill.tooLong ? price(bill.total) : L_("Unavailable", "未有資料");
+    }
+    const next = $("parking-next");
+    if (bill?.tooLong) next.textContent = L_("Maximum stay exceeded. Check the meter.", "已超出泊車時限，請檢查咪錶。");
+    else if (bill?.nextAt > now && bill.nextTotal != null) {
+      const remaining = fmtDur(Math.ceil((bill.nextAt - now) / 1000) * 1000);
+      next.textContent = L_(`Rises to ${price(bill.nextTotal)} in ${remaining}`, `${remaining} 後加至 ${price(bill.nextTotal)}`);
+    } else next.textContent = bill?.flat ? T_(C.FLAT_NAME[bill.flat]) : L_("Next charge unknown", "未能確定下次收費時間");
+  }
+  update();
+  tick = setInterval(update, 1000);
+}
+
 let tick = null;
 function renderSaved() {
   const el = $("panel-saved"); let h = `<h1>${esc(L_("Saved", "已儲存"))}</h1>`;
-  if (S.session) { const s = S.session, el2 = Date.now() - s.startedAt;
-    h += `<div class="card"><div class="sect" style="margin-top:0"><span class="accent">Ⓟ ${esc(L_("Parked now", "而家泊咗"))}</span></div><h2 style="margin:0 0 4px">${esc(T_(s.name))}</h2>
-      <div class="timer" id="timer">${fmtDur(el2)}</div><p class="note">${esc(L_("Since", "由"))} ${new Date(s.startedAt).toLocaleTimeString(S.lang === "en" ? "en-HK" : "zh-HK", { hour: "2-digit", minute: "2-digit" })}${s.floor ? " · " + esc(L_("Floor", "樓層")) + " " + esc(s.floor) : ""}${s.reminderAt ? " · 🔔 " + new Date(s.reminderAt).toLocaleTimeString(S.lang === "en" ? "en-HK" : "zh-HK", { hour: "2-digit", minute: "2-digit" }) : ""}</p>
-      <div class="row2"><a class="primary" href="https://maps.apple.com/?daddr=${s.lat},${s.lng}&dirflg=w" target="_blank" rel="noopener">🚶 ${esc(L_("Take me back to my car", "帶我返去架車度"))}</a><button class="secondary" data-act="endSession">■ ${esc(L_("End", "結束"))}</button></div>
-      <p style="margin:8px 0 0"><button data-cp="${esc(s.id)}" style="color:var(--accent);font-weight:600;min-height:40px">${esc(L_("Car park details", "停車場詳情"))}</button></p></div>`;
-    clearInterval(tick); tick = setInterval(() => { const t = $("timer"); if (t && S.session) t.textContent = fmtDur(Date.now() - S.session.startedAt); else clearInterval(tick); }, 1000);
+  if (S.session) {
+    h += parkedSessionHTML(S.session);
   } else if (S.lastSession) h += `<div class="sect"><span>${esc(L_("Last parked", "上次泊車"))}</span></div><button class="list-item" data-cp="${esc(S.lastSession.id)}"><span>Ⓟ</span><span class="txt">${esc(T_(S.lastSession.name))}<small>${new Date(S.lastSession.startedAt).toLocaleString(S.lang === "en" ? "en-HK" : "zh-HK")}</small></span></button>`;
   h += storageTip();
   const often = Object.entries(S.visits).map(([id, v]) => ({ id, ...v })).sort((a, b) => (b.n - a.n) || (b.lastAt - a.lastAt)).slice(0, 5);
@@ -1020,6 +1821,11 @@ function renderSaved() {
   h += `<button class="list-item" data-addplace="custom"><span>＋</span><span class="txt">${esc(L_("Add another place", "加入其他地點"))}</span></button>`;
   if (S.searches.length) { h += `<div class="sect"><span>🔍 ${esc(L_("Recent searches", "最近搜尋"))}</span><small><button data-act="clearSearches" style="color:var(--accent)">${esc(L_("Clear", "清除"))}</button></small></div>`; for (const s of S.searches) h += `<button class="list-item" data-gosearch="${esc(s.key)}"><span>🔍</span><span class="txt">${esc(s.title)}<small>${esc(s.subtitle)}</small></span></button>`; }
   el.innerHTML = h;
+  clearInterval(tick);
+  if (S.session) {
+    runParkingTimer(S.session);
+    if (S.session.hasPhoto) showParkingPhoto(S.session);
+  }
 }
 const fmtDur = (ms) => { const s = Math.floor(ms / 1000); return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`; };
 
@@ -1107,7 +1913,7 @@ function setTab(id) { S.tab = id; document.body.dataset.screen = id; for (const 
 function render() {
   renderTabs();
   if (S.tab === "find") renderFind(); else if (S.tab === "map") renderMap(); else if (S.tab === "saved") renderSaved(); else if (S.tab === "vehicle") renderVehicle(); else renderMore();
-  if (sheetFor && !$("sheet").hidden && rec(sheetFor)) { /* keep the sheet; badges refresh on next open */ }
+  updateDetailAvailability();
 }
 
 // ------------------------------------------------------------ events -----
@@ -1125,16 +1931,17 @@ document.addEventListener("click", async (e) => {
   if ((x = b("[data-unhide]"))) { const d = C.DEFAULT_FILTER(); S.filter = { ...S.filter, ...Object.fromEntries(x.dataset.unhide.split(",").filter(k => k in d).map(k => [k, d[k]])) }; save("filter"); rerank(); render(); return; }
   if ((x = b("#use-loc"))) { e.stopPropagation(); S.origin = { type: "current" }; save("origin"); dropDistrictFilter(); startGeo(); rerank(); render(); return; }
   if ((x = b("#open-search, #map-search"))) { openSearch("dest"); return; }
+  if ((x = b("#open-stations"))) { openSearch("station"); return; }
   if ((x = b("#find-now"))) { S.onboarded = true; save("onboarded"); if (S.origin.type === "current" && S.geo.status !== "ok" && !S.fixed) startGeo(); refresh(true).then(() => { const r0 = recommended(); if (r0) openDetail(r0.id); }); return; }
   if ((x = b("#more"))) { S.limit = (S.limit || 20) + 20; render(); return; }
-  if ((x = b("[data-nav]"))) { navigateTo(x.dataset.nav); return; }
+  if ((x = b("[data-nav]"))) {
+    if (x.hasAttribute("data-planner-action")) navigateToParkingOption(x.dataset.nav);
+    else navigateTo(x.dataset.nav);
+    return;
+  }
   if ((x = b("[data-fav]"))) { toggleFav(x.dataset.fav); const id = x.dataset.fav; openDetail(id); return; }
   if ((x = b("[data-share]"))) { shareCP(x.dataset.share); return; }
-  if ((x = b("[data-park]"))) {
-    const v = await dialog({ title: L_("I parked here", "我泊咗喺度"), text: L_("The reminder fires 10 minutes early and only while the app is open.", "提醒會早 10 分鐘發出，只限 app 開啟時。"),
-      fields: [{ id: "floor", label: L_("Floor / zone / spot (optional)", "樓層／區域／車位（可選）"), placeholder: L_("e.g. P2 · B12", "例如 P2 · B12") },
-        { id: "hrs", label: L_("Remind me before paid time ends", "收費時間完結前提醒"), type: "select", value: "0", options: [["0", L_("No reminder", "唔提醒")], ["1", L_("After 1 hour", "1 小時後")], ["2", L_("After 2 hours", "2 小時後")], ["3", L_("After 3 hours", "3 小時後")], ["4", L_("After 4 hours", "4 小時後")], ["8", L_("After 8 hours", "8 小時後")]] }], ok: L_("Start", "開始") });
-    if (!v) return; startSession(x.dataset.park, v.floor.trim(), parseFloat(v.hrs) || 0); closeSheet(); setTab("saved"); return; }
+  if ((x = b("[data-park]"))) { await parkingDialog(x.dataset.park); return; }
   if ((x = b("[data-report]"))) { openChat({ report: x.dataset.report }); return; }
   if ((x = b("#chat-fab"))) { openChat(); return; }
   if ((x = b("#chat-close"))) { closeChat(); return; }
@@ -1147,13 +1954,27 @@ document.addEventListener("click", async (e) => {
   if ((x = b("[data-pick]"))) { pickSearch(x.dataset.pick); return; }
   if ((x = b("[data-act]"))) { const a = x.dataset.act;
     if (a === "chat") openChat(); else if (a === "search") openSearch("dest"); else if (a === "locate") { S.onboarded = true; save("onboarded"); startGeo(); } else if (a === "retry") refresh("all");
+    else if (a === "editTrip") editTrip();
+    else if (a === "clearTrip") { S.trip = null; save("trip"); render(); $("panel-find").querySelector('[data-act="editTrip"]')?.focus(); }
+    else if (a === "moreTrip") { const previous = S.tripLimit; S.tripLimit += 5; render(); document.querySelectorAll(".trip-place")[previous]?.focus(); }
     else if (a === "clearBand") { S.filter = C.applyBand(S.filter, "all"); save("filter"); rerank(); render(); }
     else if (a === "backup") backupCode(); else if (a === "restore") restoreCode(); else if (a === "clearErrors") { S.errors = []; save("errors"); render(); }
     else if (a === "resetFilters") { S.filter = { ...C.DEFAULT_FILTER(), vehicleType: S.filter.vehicleType }; save("filter"); rerank(); render(); }   // the sort is its own row: Nearest stays Nearest
-    else if (a === "endSession") { if (await dialog({ title: L_("End parking session?", "結束泊車紀錄？"), ok: L_("End", "結束"), danger: true })) { endSession(); render(); } }
+    else if (a === "editSession" && S.session) await parkingDialog(S.session.id, "edit");
+    else if ((a === "removePhoto" || a === "endSession") && S.session && !savingSession) {
+      const expected = S.session, remove = a === "removePhoto";
+      if (await dialog(remove ? { title: L_("Remove parking photo?", "移除泊車相片？"), ok: L_("Remove", "移除"), danger: true } : {
+        title: L_("End parking session?", "結束泊車紀錄？"),
+        text: L_("This deletes your parking notes and photo.", "本次泊車嘅位置備註及相片將會刪除。"),
+        ok: L_("End", "結束"), danger: true
+      })) {
+        await changeParkingSession(expected, remove ? removeParkingPhoto : endSession);
+        render();
+      }
+    }
     else if (a === "clearSearches") { S.searches = []; save("searches"); render(); }
     else if (a === "addVehicle") openVehicleEditor(null);
-    else if (a === "clearCache") { IDB.clear().then(() => { toast(L_("Cache cleared", "已清除快取")); }); }
+    else if (a === "clearCache") toast(await IDB.clear() ? L_("Cache cleared", "已清除快取") : L_("Could not clear cache", "未能清除快取"));
     else if (a === "shareReports") { const text = S.reports.map(r => `${r.kind} · ${r.id} · ${new Date(r.at).toISOString()}\n${r.details}`).join("\n\n"); if (navigator.share) navigator.share({ text }).catch(() => {}); else navigator.clipboard?.writeText(text).then(() => toast(L_("Copied", "已複製"))); }
     return; }
   if ((x = b("[data-pin]"))) { const f = S.favs.find(f => f.id === x.dataset.pin); if (f) { f.pinned = !f.pinned; save("favs"); render(); } return; }
@@ -1175,10 +1996,16 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape") { if (!$("dlg").hidden) closeDialog(null); else if (chat.open) closeChat(); else if ($("search").classList.contains("on")) closeSearch(); else if (!$("sheet").hidden) closeSheet(); return; }
   if (e.key === "Tab") { if (!$("dlg").hidden) trapTab($("dlg"), e); else if (chat.open) trapTab($("chat"), e); else if (!$("sheet").hidden) trapTab($("sheet"), e); }
 });
-window.addEventListener("online", () => { S.online = true; toast(L_("Back online", "已重新連線")); refresh(true); });
-window.addEventListener("offline", () => { S.online = false; render(); });
+window.addEventListener("online", () => { S.online = true; if (search) updateSearch(); toast(L_("Back online", "已重新連線")); refresh(true); });
+window.addEventListener("offline", () => { S.online = false; if (search) updateSearch(); render(); });
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { S.now = Date.now(); refresh(false); } });
-window.addEventListener("hashchange", () => { const h = location.hash.slice(1); if (h.startsWith("cp/")) openDetail(decodeURIComponent(h.slice(3))); else if (TABS.some(t => t[0] === h) && h !== S.tab) setTab(h); });
+window.addEventListener("hashchange", () => {
+  const h = location.hash.slice(1);
+  if (h.startsWith("cp/")) {
+    const id = decodeURIComponent(h.slice(3));
+    if (sheetFor !== id || $("sheet").hidden) openDetail(id);
+  } else if (TABS.some(t => t[0] === h) && h !== S.tab) setTab(h);
+});
 // Backup for the CSS rule on html/body: Safari's own pinch gesture events.
 // Stop them everywhere except on the map, which zooms itself.
 for (const ev of ["gesturestart", "gesturechange"]) document.addEventListener(ev, (e) => { if (!e.target?.closest?.(".leaflet-container")) e.preventDefault(); }, { passive: false });
@@ -1199,7 +2026,11 @@ for (const ev of ["gesturestart", "gesturechange"]) document.addEventListener(ev
   if (h.startsWith("cp/")) openDetail(decodeURIComponent(h.slice(3)));
   else if (qs.get("cp")) openDetail(qs.get("cp"));
   setInterval(() => { if (!document.hidden) refresh(false); }, REFRESH.vacancy);
-  setInterval(() => { if (!document.hidden && S.tab === "find" && $("sheet").hidden) { S.now = Date.now(); rerank(); render(); } }, 30e3);
+  setInterval(() => {
+    if (!document.hidden && (S.tab === "find" || S.tab === "map" || sheetFor)) {
+      rerank(); render();
+    }
+  }, 30e3);
   if ("serviceWorker" in navigator && location.protocol !== "file:") {
     navigator.serviceWorker.register("sw.js").then(reg => {
       reg.addEventListener("updatefound", () => { const w = reg.installing; w && w.addEventListener("statechange", () => { if (w.state === "installed" && navigator.serviceWorker.controller) { toast(L_("Update ready. Reopen the app to use it.", "有更新，重開 app 即可使用。")); } }); });

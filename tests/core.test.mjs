@@ -18,6 +18,80 @@ const entDoc = json(join(here, "..", "data", "osm_entrances.json"));
 const curatedDoc = json(join(here, "..", "data", "curated_carparks.json"));
 const CAPTURE = C.parseHKTime("2026-09-05 10:08:00");
 
+test("parking recommendations exclude full, unknown, incompatible and overstay options", () => {
+  const option = { level: "limited", score: 20 };
+  assert.equal(C.isParkingOption(option), true);
+  for (const level of ["full", "unknown"]) assert.equal(C.isParkingOption({ ...option, level }), false);
+  assert.equal(C.isParkingOption({ ...option, score: 0 }), false);
+  assert.equal(C.isParkingOption({ ...option, stay: { tooLong: true } }), false);
+});
+
+test("a meter response without occupancy columns or records cannot replace cached vacancy", () => {
+  const index = { "meter:street": ["10006A"] };
+  assert.deepEqual(C.meterReadings("ParkingSpaceId,X,Y\n10006A,N,V\n", index, CAPTURE), {});
+  assert.deepEqual(C.meterReadings("ParkingSpaceId,ParkingMeterStatus,OccupancyStatus\n", index, CAPTURE), {});
+});
+
+test("alternatives apply every active filter before sorting by distance to the selected car park", () => {
+  const base = {
+    score: 60, level: "available", fresh: "live", fit: { kind: "fits" }, supports: true,
+    estHourly: 20, isOpen: true, rec: { vac: {} }, reading: { count: 12 },
+  };
+  const make = (id, offset, attrs = {}, changes = {}) => ({
+    ...base, id, dist: offset * 90, ...changes,
+    cp: { lat: 22.28 + offset * 0.001, lng: 114.16, kind: "offStreet", district: "centralWestern",
+      facilities: ["evCharger"], height: { metres: 2.1 }, ...attrs },
+  });
+  const target = make("target", 0);
+  const filter = { ...C.DEFAULT_FILTER(), evCharging: true, minimumClearanceMetres: 2,
+    onlyConfirmedHeight: true, includeMeters: false, maxHourlyRateHKD: 25, maxDistanceMetres: 400,
+    districts: ["centralWestern"] };
+  const ranked = [
+    make("farther", 4), target, make("not-ev", 0.1, { facilities: [] }),
+    make("meter", 0.2, { kind: "onStreetMeter" }), make("no-height", 0.3, { height: {} }),
+    make("incorrect-district", 0.4, { district: "wanChai" }),
+    make("overstay", 0.5, {}, { stay: { tooLong: true } }),
+    make("expensive", 0.6, {}, { estHourly: 30 }),
+    make("unknown-fee", 0.7, {}, { estHourly: null }),
+    make("wrong-vehicle-price", 0.8, {}, { hasVehicleRate: false }),
+    make("no-ev-bays-free", 0.9, {}, { reading: { count: 12, evCount: 0 } }),
+    make("outside-range", 5), make("unknown-distance", 0.7, {}, { dist: null }), make("nearer", 3),
+  ];
+  assert.deepEqual(C.parkingAlternatives(target, ranked, filter).map(r => r.id), ["nearer", "farther"]);
+});
+
+test("entrance directions require source evidence and ambiguous pins route to the car park", () => {
+  const parks = C.normalizeInfo(infoEN, infoTC);
+  const cp = parks.find(p => p.id === "12");
+  const guide = {
+    carParkId: cp.id,
+    entranceStreetEN: "Example Road", entranceStreetTC: "測試道",
+    entranceSourceURL: "https://example.com/visit", entranceCheckedOn: "2026-08-01",
+    entranceClearanceMetres: 1.75,
+  };
+  const first = { lat: cp.lat + 0.00010, lng: cp.lng };
+  const second = { lat: cp.lat + 0.00015, lng: cp.lng };
+  const location = { lat: cp.lat, lng: cp.lng };
+  const apply = entry => C.applyCurated([cp], { entries: [entry] })[0];
+  const verified = apply({ ...guide, entranceLatitude: first.lat, entranceLongitude: first.lng });
+  assert.equal(C.entranceConfidence(verified), "verified");
+  assert.deepEqual(C.navPoint(verified), first);
+  assert.equal(C.fit({ heightMetres: 1.85 }, verified).kind, "doesNotFit");
+  assert.equal(C.entranceConfidence(apply({ ...guide, entranceLatitude: 52, entranceLongitude: 0 })), "approximate");
+  assert.equal(apply({ ...guide, entranceSourceURL: "javascript:alert(1)" }).entranceGuide, undefined);
+  assert.equal(apply({ ...guide, entranceCheckedOn: "2026-02-30" }).entranceGuide, undefined);
+  assert.equal(apply({ ...guide, carParkId: null, matchNames: [cp.name.en] }).entranceGuide, undefined);
+  const [mapped] = C.attachEntrances([cp], { entrances: [first] });
+  assert.equal(C.entranceConfidence(mapped), "mapped");
+  assert.deepEqual(C.navPoint(mapped), first);
+  const [ambiguous] = C.attachEntrances([cp], { entrances: [first, second] });
+  assert.equal(ambiguous.entrance.candidateCount, 2);
+  assert.deepEqual(C.navPoint(ambiguous), location);
+  const [streetGuide] = C.attachEntrances([apply(guide)], { entrances: [first] });
+  assert.equal(streetGuide.entranceGuide.street.en, "Example Road");
+  assert.deepEqual(C.navPoint(streetGuide), location);
+});
+
 test("Hong Kong bounds and clamping", () => {
   for (const [lat, lng] of [[22.2820, 114.1580], [22.5450, 114.2200], [22.1660, 114.2600], [22.2540, 113.8630], [22.5400, 114.4290]]) assert.ok(C.inHK({ lat, lng }));
   for (const [lat, lng] of [[22.6390, 113.8110], [23.1290, 113.2640], [22.1987, 113.5439], [51.5074, -0.1278], [0, 0]]) assert.ok(!C.inHK({ lat, lng }));
@@ -783,4 +857,38 @@ test("assistant: facts about one car park and the nearest spaces, both languages
   for (let k = 1; k < near.length; k++) assert.ok(ranked.find(x => x.id === near[k - 1].id).dist <= ranked.find(x => x.id === near[k].id).dist);
   assert.ok(near.every(x => x.text.includes(" · ")));
   assert.deepEqual(C.chatNearest(ranked.map(x => ({ ...x, dist: null })), "en"), []);
+});
+
+test("EV and accessible bays: expired counts cannot imply a facility or current availability", () => {
+  const ctx = { now: CAPTURE, vehicle: { type: "privateCar", needsEVCharging: true } };
+  const base = { ...C.normalizeInfo(infoEN, infoTC).find(p => p.id === "12"), facilities: [], capacity: {} };
+  const evaluate = (updatedAt, extra = {}, evCount = 3) => C.evaluate({
+    cp: { ...base, ...extra }, vac: { privateCar: { kind: "count", count: 10, evCount, disabledCount: 1, updatedAt } }
+  }, ctx);
+  const matches = (r, key) => C.matchesFilter({ ...C.DEFAULT_FILTER(), [key]: true }, r);
+  const evReason = r => r.reasons.some(([key]) => key === "evCharging");
+  const chat = (r, lang = "en") => C.chatFacts(["ev"], r, ctx, lang)[0];
+  const expired = CAPTURE - 90 * 60e3;
+  for (const time of [expired, null]) {
+    const r = evaluate(time);
+    assert.equal(matches(r, "evCharging"), false);
+    assert.equal(matches(r, "accessibleSpaces"), false);
+    assert.equal(evReason(r), false);
+    assert.match(chat(r), /No EV charging listed/);
+    assert.match(chat(r, "tc"), /未列出充電設施/);
+  }
+  for (const extra of [{ facilities: ["evCharger", "disabilities"] }, { capacity: { privateCar: { ev: 5, disabled: 2 } } }]) {
+    const r = evaluate(expired, extra);
+    assert.ok(matches(r, "evCharging") && matches(r, "accessibleSpaces") && evReason(r));
+    assert.match(chat(r), extra.facilities ? /Charger listed/ : /No charger listed.*5 EV bays listed/);
+    assert.match(chat(r), /Charger operating status unavailable/);
+    assert.doesNotMatch(chat(r), /3 free/);
+    assert.doesNotMatch(chat(r, "tc"), /3 個空置/);
+  }
+  const live = evaluate(CAPTURE);
+  assert.ok(matches(live, "evCharging") && matches(live, "accessibleSpaces") && evReason(live));
+  assert.match(chat(live), /3 free now/);
+  assert.match(chat(live, "tc"), /而家 3 個空置/);
+  assert.match(chat(evaluate(CAPTURE, { facilities: ["evCharger"] }, 0)), /0 free now/);
+  assert.match(chat(evaluate(CAPTURE - 20 * 60e3)), /3 free.*20 min ago/);
 });

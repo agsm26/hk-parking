@@ -41,7 +41,7 @@ PUSH_URL = f"git@github.com:{REPO}.git"               # writing uses this Mac's 
 AUTHOR = ("agsm26", "306416957+agsm26@users.noreply.github.com")
 HERE = pathlib.Path(__file__).resolve().parent
 BASE_FILE = HERE / ".publish-base"
-NEEDED = ["index.html", "app.js", "core.js", "sw.js", "manifest.json"]   # without these it is not the app
+NEEDED = ["index.html", "app.js", "core.js", "trip.js", "offers.js", "stations.js", "forecast.js", "sw.js", "manifest.json"]
 STAMPED = ("sw.js", "app.js")                                             # bump.py writes a version into these
 STAMP_LINE = re.compile(rb'const (?:APP_)?VERSION = "[^"]*";')
 NOT_SERVED = re.compile(r"(README|DEPLOY|LICENSE)\.md$|[^/]+\.py$|collect_patterns\.mjs$|tests/|\.github/")
@@ -469,7 +469,10 @@ def run_tests():
     if not node:
         print("Node is not installed on this Mac, so tests run on GitHub after publishing (Actions tab).")
         return
-    for cmd in ([node, "--test", "tests/core.test.mjs"], [node, "--check", "app.js"], [node, "--check", "sw.js"]):
+    tests = sorted(str(path.relative_to(CLONE)) for path in CLONE.glob("tests/*.test.mjs"))
+    if not tests:
+        raise Stop("The app's Node tests are missing from the checked-out files.")
+    for cmd in ([node, "--test", *tests], [node, "--check", "app.js"], [node, "--check", "sw.js"]):
         r = subprocess.run(cmd, cwd=CLONE, capture_output=True, text=True)
         if r.returncode:
             raise Stop("Tests failed, so nothing was published:\n" + (r.stdout + r.stderr)[-3000:])

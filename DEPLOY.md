@@ -17,7 +17,8 @@ repository front page next to the README.
    "Add a README file". Create repository.
 2. Go to https://github.com/agsm26/hk-parking/upload/main. In Finder open
    `Project: Park App/web` and drag **everything** into the upload box: the
-   files (`index.html`, `app.js`, `core.js`, `sw.js`, `manifest.json`,
+   files (`index.html`, `app.js`, `core.js`, `trip.js`, `offers.js`,
+   `stations.js`, `forecast.js`, `sw.js`, `manifest.json`,
    `README.md`, `DEPLOY.md`, `LICENSE.md`, `make-icons.py`) and the folders (`data`,
    `icons`, `vendor`, `tests`). Folders upload with their contents. Scroll down
    and click **Commit changes**.

@@ -1,0 +1,114 @@
+// Arrival estimates describe past private-car reports. They never consume
+// the current vacancy count or the undated rolling average in a v1 slice.
+import { base64ToBytes, bytesToBase64, dayType, hkDate, sliceFor } from "./core.js";
+
+const DAY = 86400e3;
+export const HISTORY = { minimum: 4, retain: 8, days: 56, recent: 14, horizon: 14 };
+
+// An absent calendar (including a missing year) is not evidence of a normal day.
+export function dayStatus(date, holidays) {
+  if (!(holidays instanceof Set)) return "calendar";
+  if (holidays.has(date)) return "holiday";
+  const year = date.slice(0, 5);
+  return [...holidays].some(d => typeof d === "string" && d.startsWith(year)) ? "normal" : "calendar";
+}
+
+// Four consecutive IDs per byte, least significant pair first. 0 = no
+// observation, 1 = no space, 2 = space reported. IDs are append-only, so
+// older (shorter) days have no observations for subsequently added IDs.
+export const statusAt = (bytes, index) => (bytes[index >> 2] >> (2 * (index & 3))) & 3;
+
+// Every row in a comparison reads the same files. Decode once per downloaded
+// day and retain the result only as long as that response stays in memory.
+const decoded = new WeakMap();
+export function decodeDay(row, slice, size) {
+  const ms = Date.parse(row?.date);
+  if (!Number.isFinite(ms) || hkDate(ms) !== row.date || dayType(ms) !== Number(slice[0])) return null;
+  if (!row.d || typeof row.d !== "string" || row.d.length > 4 * Math.ceil(size / 12)) return null;
+  const cached = decoded.get(row);
+  if (cached?.size === size && cached.d === row.d) return cached.bytes;
+  const bytes = base64ToBytes(row.d);
+  if (bytes.length > Math.ceil(size / 4) || bytesToBase64(bytes) !== row.d) return null;
+  for (let i = 0; i < bytes.length * 4; i++) {
+    const status = statusAt(bytes, i);
+    if (status === 3 || (status && i >= size)) return null;
+  }
+  decoded.set(row, { d: row.d, size, bytes });
+  return bytes;
+}
+
+const indexes = new WeakMap();
+function positionsFor(ids) {
+  const saved = indexes.get(ids);
+  if (saved?.size === ids.length) return saved;
+  const positions = new Map();
+  for (const [i, key] of ids.entries()) {
+    if (typeof key !== "string" || !key || positions.has(key)) return null;
+    positions.set(key, i);
+  }
+  indexes.set(ids, positions);
+  return positions;
+}
+
+export function arrivalEstimate(id, { ids, slice, arrival, now, holidays, vehicleType = "privateCar", altIds = [] }) {
+  const source = id.startsWith("meter:") ? "meters" : "carparks";
+  const unavailable = kind => ({ kind, source, samples: 0, withSpaces: 0, latest: null, confidence: null });
+  if (vehicleType !== "privateCar") return unavailable("unsupported");
+  if (![now, arrival].every(ms => Number.isFinite(ms) && Math.abs(ms) <= 8e15) ||
+      arrival < now || arrival - now > HISTORY.horizon * DAY) {
+    return unavailable("horizon");
+  }
+  const target = dayStatus(hkDate(arrival), holidays);
+  if (target !== "normal") return unavailable(target);
+  if (!slice || slice.slice !== sliceFor(arrival) || !Array.isArray(ids)) return unavailable("insufficient");
+  const collected = Date.parse(slice.at);
+  if (!Number.isFinite(collected) || collected > now || sliceFor(collected) !== slice.slice) return unavailable("insufficient");
+  if (now - collected > HISTORY.recent * DAY) return unavailable("stale");
+  if (slice.version !== 2 || !Array.isArray(slice.days) || slice.days.length > HISTORY.retain) return unavailable("insufficient");
+
+  const index = positionsFor(ids);
+  const positions = [id, ...(altIds ?? [])]
+    .filter(key => index?.has(key) && key.startsWith("meter:") === (source === "meters"))
+    .map(key => index.get(key));
+  if (!positions.length) return unavailable("insufficient");
+  const today = hkDate(now);
+  let samples = 0, withSpaces = 0, latest = null, previous = "";
+  for (const row of slice.days) {
+    const bytes = decodeDay(row, slice.slice, ids.length);
+    if (!bytes || row.date <= previous || row.date > hkDate(collected)) return unavailable("insufficient");
+    previous = row.date;
+    if (row.date >= today || dayStatus(row.date, holidays) !== "normal") continue;
+    // Merged government listings represent one car park. Conflicting
+    // reports on a date cannot establish whether there were spaces.
+    const statuses = new Set(positions.map(i => statusAt(bytes, i)).filter(Boolean));
+    if (statuses.size !== 1) continue;
+    latest = row.date;
+    if (Date.parse(today) - Date.parse(latest) > HISTORY.days * DAY) continue;
+    samples++;
+    if (statuses.has(2)) withSpaces++;
+  }
+  if (latest && Date.parse(today) - Date.parse(latest) > HISTORY.recent * DAY) return unavailable("stale");
+  if (samples < HISTORY.minimum) return unavailable("insufficient");
+  const fraction = withSpaces / samples;
+  const kind = fraction >= 0.7 ? "usuallyFree" : fraction <= 0.3 ? "usuallyFull" : "mixed";
+  return { kind, samples, withSpaces, latest, confidence: samples >= 8 ? "moderate" : "low", source };
+}
+
+export function arrivalText(result, lang) {
+  const { kind, samples, withSpaces, latest, confidence, source } = result;
+  const en = lang === "en";
+  switch (kind) {
+    case "unsupported": return en ? "History covers private cars only." : "過往紀錄只涵蓋私家車。";
+    case "holiday": return en ? "No estimate for public holidays." : "公眾假期暫無估算。";
+    case "calendar": return en ? "Holiday calendar unavailable for this date." : "未有呢日嘅假期資料。";
+    case "horizon": return en ? "Choose an arrival within the next 14 days." : "請選擇未來 14 日內嘅到達時間。";
+    case "stale": return en ? "No recent history for this hour." : "呢個時段未有近期紀錄。";
+    case "insufficient": return en ? "Not enough comparable days for this hour." : "呢個時段未有足夠同類日子嘅紀錄。";
+  }
+  const title = kind === "usuallyFree" ? (en ? "Usually has spaces" : "通常有位")
+    : kind === "usuallyFull" ? (en ? "Usually full" : "通常爆滿") : (en ? "Mixed history" : "時有時冇");
+  const feed = source === "meters" ? (en ? "Meter sensors" : "咪錶感應器") : (en ? "Car park feed" : "停車場資料");
+  return en
+    ? `${title} · Spaces reported on ${withSpaces} of ${samples} similar days at this hour. ${confidence === "moderate" ? "Moderate" : "Low"} confidence · ${feed} · Last observed ${latest}`
+    : `${title} · ${samples} 個同類日子中有 ${withSpaces} 日喺呢個時段錄得空位。可信度${confidence === "moderate" ? "中等" : "低"} · ${feed} · 最後紀錄 ${latest}`;
+}

@@ -111,6 +111,7 @@ nav.tabs button[aria-current="page"]{color:var(--accent)}
 .row2{display:flex;gap:8px}
 .row2>*{flex:1}
 .status{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px;color:var(--ink-soft);margin:10px 0 4px}
+.feed-status{display:grid;gap:3px;line-height:1.35}
 .status button{color:var(--accent);font-weight:600;font-size:13px}
 .quiet{min-height:36px;padding:0 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:13px}
 .sect{display:flex;align-items:center;gap:8px;margin:14px 0 8px;font-size:14px;font-weight:600;color:var(--ink-soft)}
@@ -137,6 +138,24 @@ nav.tabs button[aria-current="page"]{color:var(--accent)}
 .lv-available{color:var(--ok)} .lv-limited{color:var(--warn)} .lv-full{color:var(--full)} .lv-unknown{color:var(--unk)}
 .fresh.live{color:var(--ok)} .fresh.delayed{color:var(--warn)} .fresh.stale,.fresh.none{color:var(--unk)}
 .reasons{font-size:13px;color:var(--ink-soft);margin:-2px 0 10px}
+.parking-backup{margin-top:18px;padding-top:2px;border-top:1px solid var(--line)}
+.parking-backup .sect{margin-top:10px}
+.backup-note{margin:12px 0}
+.trip-start,.trip-controls{margin-top:10px}
+.trip-comparison h2{font-size:18px;margin:0 0 3px}
+.trip-option{padding:10px 0;border-top:1px solid var(--line)}
+.trip-option-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px}
+.trip-option-head strong{text-align:right;font-size:14px;max-width:45%;font-variant-numeric:tabular-nums}
+.trip-place{color:var(--accent);font-weight:650;text-align:left;min-height:36px}
+.trip-option .note{margin:3px 0}
+.arrival-estimate{padding:5px 8px;background:var(--unk-soft);border-radius:6px}
+.trip-offers summary{color:var(--accent);font-size:13px;font-weight:650;padding:6px 0;cursor:pointer}
+.trip-offer{font-size:14px;margin:4px 0 9px}
+.trip-offer p{margin:3px 0}
+.detail-trip{padding-bottom:8px;margin-bottom:10px;border-bottom:1px solid var(--line)}
+.detail-trip p{margin:3px 0}
+.detail-alternative{margin-bottom:12px}
+.entrance-info{margin:8px 0 12px}
 .more{width:100%;min-height:var(--tap);border:1px solid var(--line);border-radius:12px;background:var(--surface);font-size:15px;margin-top:2px}
 .state{text-align:center;padding:36px 18px;color:var(--ink-soft)}
 .state .ic{font-size:40px;margin-bottom:8px}
@@ -183,6 +202,15 @@ footer.attr{padding:20px 0 12px;font-size:12px;color:var(--ink-soft);text-align:
 .offline-bar{background:var(--warn-soft,#fff4e0);color:var(--warn,#b36b00);border:1px solid var(--warn,#b36b00);border-radius:10px;padding:8px 12px;font-size:13px;margin:8px 0}
 .err{font-size:12px;color:var(--ink-soft);font-variant-numeric:tabular-nums;word-break:break-all}
 
+/* ---- station comparison ---- */
+#open-stations.secondary{margin-top:8px}
+#station-title{font-size:16px;margin:0}
+.station-links{display:flex;align-items:center;justify-content:space-between;gap:4px 10px;flex-wrap:wrap}
+.station-option{border-top:1px solid var(--line);font-size:14px}
+.station-option button{font-size:15px;font-weight:600;display:block;width:100%;text-align:left;color:var(--accent);overflow-wrap:anywhere}
+.station-links a,.station-option button,.station-links button{min-height:44px;display:flex;align-items:center}
+.station-links .fresh{font-size:13px}
+
 /* ---- search panel ---- */
 .search-panel{position:fixed;inset:0;z-index:55;background:var(--bg);display:none;flex-direction:column;padding-top:env(safe-area-inset-top)}
 .search-panel.on{display:flex}
@@ -211,6 +239,13 @@ footer.attr{padding:20px 0 12px;font-size:12px;color:var(--ink-soft);text-align:
 .list-item .act{display:flex;gap:6px}
 .list-item .act button{min-width:44px;min-height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);font-size:14px;padding:0 10px}
 .timer{font-variant-numeric:tabular-nums;font-size:28px;font-weight:700}
+.parking-summary{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:14px}
+.parking-summary>div{background:var(--bg);border-radius:12px;padding:10px;min-width:0}
+.parking-summary span{display:block;font-size:13px;color:var(--ink-soft);margin-bottom:4px}
+.parking-summary b{font-size:clamp(16px,5vw,22px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#parking-next{margin:10px 0 4px;font-weight:600;font-size:14px;font-variant-numeric:tabular-nums}
+#parking-photo{display:block;max-width:100%;max-height:50dvh;object-fit:contain;margin:8px auto;border-radius:12px}
+#dlg-photo{padding:10px;font-size:14px;min-width:0}
 .details-text{white-space:pre-line}
 
 /* ---- map ---- */

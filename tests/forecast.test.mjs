@@ -1,0 +1,152 @@
+// Pure, in-memory observations. Never touches the scheduled job's output.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { decodeSlice, encodeSlice, parseHKTime as hk } from "../core.js";
+import { foldHistory, sampleFeeds } from "../collect_patterns.mjs";
+import { arrivalEstimate, arrivalText } from "../forecast.js";
+
+const holidays = new Set(["2026-01-01", "2026-10-01", "2027-01-01"]);
+const dates = ["2026-08-20", "2026-08-21", "2026-08-24", "2026-08-25",
+  "2026-08-26", "2026-08-27", "2026-08-28", "2026-08-31"];
+const now = hk("2026-09-02 16:00"), arrival = hk("2026-09-02 17:00");
+const empty = { version: 1, count: 0, ids: [], slices: [] };
+const parking = (id, vacancy, lastupdate, vacancy_type = "A") =>
+  ({ park_Id: id, privateCar: [{ vacancy_type, vacancy, lastupdate }] });
+const samples = (time, ...rows) => sampleFeeds(hk(time), { results: rows });
+
+function history(counts) {
+  let index = empty, slice;
+  counts.forEach((count, i) => {
+    const time = dates[i] + " 17:15";
+    const sample = samples(time, parking("12", count, time));
+    ({ index, slice } = foldHistory(index, slice, sample, hk(time), holidays));
+  });
+  return { ids: index.ids, slice, now, arrival, holidays };
+}
+
+test("collector accepts only fresh same-hour private-car readings and dated meter snapshots", () => {
+  const time = "2026-09-02 17:02";
+  const result = samples(time, parking("good", 7, time), parking("indicator", 0, time, "B"),
+    parking("late", 0, "2026-09-02 16:59"), parking("future", 2, "2026-09-02 17:03"),
+    parking("unknown", -1, time), parking("old", 2, "2026-09-01 17:02"), parking("missing", 2, null));
+  assert.deepEqual([...result.keys()], ["good", "indicator"]);
+  assert.equal(result.get("indicator").hasSpace, false);
+  assert.equal(samples("2026-09-02 17:10", parking("stale", 3, time)).size, 0);
+  const csv = "ParkingSpaceId,ParkingMeterStatus,OccupancyStatus\n1,N,V\n2,N,O\n";
+  const meters = modified => sampleFeeds(hk(time), null, { csv, modified }, { "meter:test": ["1", "2"] });
+  assert.equal(meters(hk(time)).get("meter:test").count, 1);
+  assert.equal(meters(null).size, 0);
+  assert.equal(meters(hk(time) - 600_000).size, 0);
+  assert.equal(sampleFeeds(hk(time), null, { csv: csv + "1,N,O\n", modified: hk(time) },
+    { "meter:duplicate": ["1", "2"] }).size, 0);
+  for (const bay of ["", "3,N,?"]) {
+    assert.equal(sampleFeeds(hk(time), null, { csv: csv + bay, modified: hk(time) },
+      { "meter:partial": ["1", "2", "3"] }).size, 0);
+  }
+});
+
+test("a repeated run fills holes without double-counting, losing IDs or promoting legacy averages", () => {
+  const time = "2026-09-02 17:16";
+  const ids = ["12", "21", "22", "23", "24"];
+  const index = { version: 1, ids, slices: ["0-17"], count: ids.length };
+  const prev = { version: 1, slice: "0-17", at: "2026-09-01T09:17:00Z", places: 1,
+    d: encodeSlice(ids, { "12": { typ: 8, tight: 0, n: 19 } }) };
+  const sample = samples(time, parking("12", 1, time), parking("24", 0, time));
+  const first = foldHistory(index, prev, sample, hk(time), holidays);
+  assert.equal(first.slice.days.length, 1);
+  assert.equal(foldHistory(index, first.slice, sample, hk(time), holidays), null);
+  const later = "2026-09-02 17:45";
+  const more = samples(later, parking("12", 3, later), parking("newid", 4, later));
+  const second = foldHistory(index, first.slice, more, hk(later), holidays);
+  assert.deepEqual(second.index.ids, [...ids, "newid"]);
+  assert.equal(second.added, 1);
+  assert.equal(second.slice.days.length, 1);
+  assert.equal(decodeSlice(second.index.ids, second.slice.d)["12"].n, 20);
+  assert.equal(arrivalEstimate("12", { ids: second.index.ids, slice: second.slice,
+    now: hk("2026-09-03 14:00"), arrival: hk("2026-09-03 17:10"), holidays }).kind, "insufficient");
+  assert.throws(() => foldHistory(index, null, sample, hk(time), holidays), /missing slice/);
+  assert.throws(() => foldHistory(index, { ...prev, d: "?" }, sample, hk(time), holidays), /Invalid pattern/);
+  assert.throws(() => foldHistory(index, { ...first.slice, days: [{ date: "2026-08-20", d: "bad" }] },
+    sample, hk(time), holidays), /Invalid dated/);
+  assert.equal(foldHistory(index, prev, sample, hk(time), new Set(["2026-09-02"])), null);
+});
+
+test("arrival reports observed days, frequency, source and age independently of current availability", () => {
+  assert.equal(arrivalEstimate("12", history([1, 1, 1])).kind, "insufficient");
+  const result = arrivalEstimate("12", history([1, 0, 2, 3]));
+  assert.deepEqual(result, { kind: "usuallyFree", samples: 4, withSpaces: 3, latest: dates[3],
+    source: "carparks", confidence: "low" });
+  assert.match(arrivalText(result, "en"), /3 of 4.*Low confidence.*2026-08-25/);
+  assert.match(arrivalText(result, "tc"), /4 個同類日子.*3 日.*2026-08-25/);
+  const mixed = arrivalEstimate("12", history([1, 0, 1, 0]));
+  assert.equal(mixed.kind, "mixed");
+  const sparse = arrivalEstimate("12", history([0, 0, 0, 1, 0, 0, 0, 0]));
+  assert.equal(sparse.kind, "usuallyFull");
+  assert.equal(sparse.confidence, "moderate");
+});
+
+test("dates, not merged IDs, count as independent observations, and conflicts abstain", () => {
+  const input = history([1, 2, 3, 4]);
+  input.ids.push("alt");
+  input.altIds = ["alt"];
+  for (const day of input.slice.days) day.d = "Cg=="; // both positive
+  assert.equal(arrivalEstimate("12", input).samples, 4);
+  input.slice.days[0].d = "Bg=="; // conflicting alias
+  assert.equal(arrivalEstimate("12", input).kind, "insufficient");
+  input.slice.days[0].d = "CA=="; // alias alone
+  assert.equal(arrivalEstimate("12", input).samples, 4);
+});
+
+test("only distinct prior days inside the rolling window qualify", () => {
+  const data = history([1, 1, 1, 1]);
+  data.slice.days[0].date = "2026-06-01";
+  assert.equal(arrivalEstimate("12", data).kind, "insufficient");
+  data.slice.days[0].date = dates[0];
+  data.slice.days[3].date = "2026-09-02";
+  data.slice.at = "2026-09-02T09:01:00Z";
+  data.now = hk("2026-09-02 17:02");
+  data.arrival = hk("2026-09-02 17:30");
+  assert.equal(arrivalEstimate("12", data).kind, "insufficient");
+
+  const full = history(Array(8).fill(1));
+  const index = { version: 1, ids: full.ids, count: 1, slices: ["0-17"] };
+  const time = "2026-09-01 17:05";
+  const sample = samples(time, parking("12", 0, time));
+  const { slice } = foldHistory(index, full.slice, sample, hk(time), holidays);
+  assert.equal(slice.days.length, 8);
+  assert.equal(slice.days[0].date, dates[1]);
+  assert.equal(arrivalEstimate("12", { ...full, slice }).withSpaces, 7);
+});
+
+test("the local hour after Friday midnight uses Saturday recordings, with one source per ID", () => {
+  const data = { ids: ["meter:first"], holidays, now: Date.parse("2026-09-04T15:45:00Z"),
+    arrival: Date.parse("2026-09-04T16:15:00Z"), slice: {
+      version: 2, at: "2026-08-28T16:21:00Z", slice: "1-00",
+      days: [8, 15, 22, 29].map(day => ({ date: "2026-08-" + String(day).padStart(2, "0"), d: "Ag==" })),
+    } };
+  const result = arrivalEstimate("meter:first", data);
+  assert.equal(result.kind, "usuallyFree");
+  assert.equal(result.source, "meters");
+  assert.equal(arrivalEstimate("12", { ...data, altIds: ["meter:first"] }).kind, "insufficient");
+});
+
+test("holidays, unsupported vehicle classes, malformed data and sparse or stale evidence abstain", () => {
+  const data = history([1, 2, 0, 2]);
+  const check = overrides => arrivalEstimate("12", { ...data, ...overrides }).kind;
+  assert.equal(check({ holidays: new Set(["2026-09-02"]) }), "holiday");
+  assert.equal(check({ holidays: new Set(["2026-08-24"]) }), "insufficient");
+  assert.equal(check({ holidays: new Set(["2027-01-01"]) }), "calendar");
+  assert.equal(check({ vehicleType: "motorCycle" }), "unsupported");
+  assert.equal(check({ arrival: hk("2026-09-05 17:10") }), "insufficient"); // Saturday
+  assert.equal(check({ arrival: hk("2026-09-02 18:10") }), "insufficient");
+  assert.equal(check({ arrival: hk("2026-10-20 17:00") }), "horizon");
+  const changed = slice => check({ slice: { ...data.slice, ...slice } });
+  assert.equal(changed({ version: 1 }), "insufficient");
+  assert.equal(changed({ days: Array(4).fill(data.slice.days[0]) }), "insufficient");
+  assert.equal(changed({ at: "2027-06-03T09:00:00Z" }), "insufficient");
+  assert.equal(changed({ days: [{ date: dates[0], d: "Aw==" }] }), "insufficient");
+  const stale = { now: hk("2026-09-17 16:00"), arrival: hk("2026-09-17 17:00") };
+  assert.equal(check(stale), "stale");
+  // A recent collection for an unrelated car park does not refresh our own dates.
+  assert.equal(check({ ...stale, slice: { ...data.slice, at: "2026-09-16T09:00:00Z" } }), "stale");
+});

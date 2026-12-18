@@ -1,7 +1,23 @@
 {
   "version": 1,
-  "_readme": "Facts published by car park operators on their own websites, read by hand and recorded with the page URL and the date checked. Only what the page says; no guessed heights or fees. Re-check every few months: tariffs change. Match by carParkId or carParkIds (one-stop park_Id or osm:… id). An entry that names an id attaches ONLY to that id; matchNames are then just extra search terms. An entry with no id falls back to matching those names, and should set `near` {lat,lng,radiusMetres} to fence that match to the right place.",
+  "_readme": "Facts transcribed from operator or government sources with URL and check date. Match by carParkId or carParkIds (one-stop park_Id or osm:… id). For entries without IDs, matchNames may match a name near the optional near location. Entrance guidance requires an explicit ID, entranceStreetEN or entranceStreetTC, entranceSourceURL and entranceCheckedOn. Supply entranceLatitude and entranceLongitude only when the evidence identifies the vehicle gate coordinates. Leave both out for street-level guidance. Record published clearance in metres using entranceClearanceMetres.",
   "entries": [
+    {
+      "carParkId": "tdc5p1",
+      "matchNames": [
+        "Hopewell Centre",
+        "合和中心"
+      ],
+      "entranceStreetEN": "Kennedy Road",
+      "entranceStreetTC": "堅尼地道",
+      "entranceNoteEN": "Use Kennedy Road for vehicle access. Queen’s Road East is the building address.",
+      "entranceNoteTC": "車輛請由堅尼地道駛入。皇后大道東是大廈地址。",
+      "entranceSourceURL": "https://api.data.gov.hk/v1/carpark-info-vacancy?data=info&lang=en_US&carparkIds=tdc5p1",
+      "entranceCheckedOn": "2026-12-18",
+      "sourceURL": "https://api.data.gov.hk/v1/carpark-info-vacancy?data=info&lang=en_US&carparkIds=tdc5p1",
+      "checkedOn": "2026-12-18",
+      "_note": "The Transport Department displayAddress in English and Chinese names the vehicle entrance street. The published coordinates locate the car park and do not identify the gate."
+    },
     {
       "carParkId": "osm:way/1444260590",
       "matchNames": [
@@ -90,6 +106,22 @@
       "feeTC": "07:01–23:00 每小時 HK$32；23:01–07:00 每小時 HK$18。代客泊車每小時 HK$60（最少 1 小時），每日 10:00–02:00。",
       "notesEN": "EV charging: One ifc B3 one medium-speed charger; Two ifc B4 seven DC quick chargers, B5 twenty-one medium-speed, three DC quick and three Tesla V3 Superchargers. HK$3 per kWh plus HK$5 per minute idle fee 15 minutes after charging completes. Complimentary parking: HK$300 same-day electronic spending for 2 hours, HK$500 for 3 hours.",
       "notesTC": "電動車充電：一期 B3 設 1 個中速充電器；二期 B4 設 7 個直流快速充電器，B5 設 21 個中速、3 個直流快速及 3 個 Tesla V3 超級充電站。每度電 HK$3，充電完成 15 分鐘後每分鐘收 HK$5 佔用費。免費泊車：即日電子消費滿 HK$300 可享 2 小時，滿 HK$500 可享 3 小時。",
+      "parkingOffers": [
+        {
+          "title": { "en": "Electronic spending", "tc": "電子消費優惠" },
+          "terms": { "en": "HK$300 in same-day electronic spending. Confirm receipt and redemption rules with the mall.", "tc": "即日電子消費滿 HK$300。單據及換領條款請向商場查詢。" },
+          "minimumSpendHKD": 300,
+          "freeMinutes": 120,
+          "sameDay": true
+        },
+        {
+          "title": { "en": "Higher spending tier", "tc": "較高消費優惠" },
+          "terms": { "en": "HK$500 in same-day electronic spending. Confirm receipt and redemption rules with the mall.", "tc": "即日電子消費滿 HK$500。單據及換領條款請向商場查詢。" },
+          "minimumSpendHKD": 500,
+          "freeMinutes": 180,
+          "sameDay": true
+        }
+      ],
       "phone": "3416 3112",
       "website": "https://ifc.com.hk/en/mall/parking/",
       "sourceURL": "https://ifc.com.hk/en/mall/parking/",
@@ -155,6 +187,21 @@
       "feeTC": "每小時 HK$26，24 小時，星期一至日及公眾假期。",
       "notesEN": "About 131 EV charging stations across the North and South car parks: DC charger HK$3 per kWh, AC charger HK$2.6 per kWh (effective 2 May 2025), idle fee HK$5 per minute after 15 minutes. Complimentary parking: 1 hour for every HK$100 single spend, 3 hours for two PREMIERE CINEMAS tickets, up to 5 hours a day.",
       "notesTC": "南北停車場合共約 131 個電動車充電站：直流每度電 HK$3，交流每度電 HK$2.6（2025 年 5 月 2 日起），超時 15 分鐘後每分鐘 HK$5。免費泊車：單一消費每滿 HK$100 送 1 小時，兩張 PREMIERE 戲票送 3 小時，每日最多 5 小時。",
+      "parkingOffers": [
+        {
+          "title": { "en": "Single purchase", "tc": "單一消費優惠" },
+          "terms": { "en": "One hour per HK$100 in a single purchase, up to five hours a day. Confirm redemption rules with the mall.", "tc": "單一消費每滿 HK$100 可享 1 小時，每日最多 5 小時。換領條款請向商場查詢。" },
+          "minimumSpendHKD": 100,
+          "freeMinutes": 60,
+          "sameDay": true
+        },
+        {
+          "title": { "en": "Cinema tickets", "tc": "戲票優惠" },
+          "terms": { "en": "Two PREMIERE CINEMAS tickets. Confirm eligible tickets and redemption rules with the mall.", "tc": "憑兩張 PREMIERE CINEMAS 戲票可享優惠。適用戲票及換領條款請向商場查詢。" },
+          "freeMinutes": 180,
+          "sameDay": true
+        }
+      ],
       "phone": "2735 5234",
       "website": "https://www.elementshk.com/eng/elements/location/parking",
       "sourceURL": "https://www.elementshk.com/eng/elements/location/parking",
@@ -217,6 +264,24 @@
       "feeTC": "星期一至五每小時 HK$32；星期六、日及公眾假期每小時 HK$37。",
       "notesEN": "Payment by credit card, EPS, debit card, Apple Pay, BoC Pay, Google Pay, PayMe, Samsung Pay, UnionPay, Alipay and WeChat Pay. Complimentary parking for The Point members: 3 hours for HK$200 same-day electronic spending on weekdays, 2 hours for HK$400 at weekends and on public holidays.",
       "notesTC": "接受信用卡、易辦事、借記卡、Apple Pay、BoC Pay、Google Pay、PayMe、Samsung Pay、銀聯、支付寶及微信支付。The Point 會員免費泊車：平日即日電子消費滿 HK$200 享 3 小時，週末及公眾假期滿 HK$400 享 2 小時。",
+      "parkingOffers": [
+        {
+          "title": { "en": "The Point weekday offer", "tc": "The Point 會員平日優惠" },
+          "terms": { "en": "The Point members. HK$200 in same-day electronic spending, Monday to Friday excluding public holidays.", "tc": "適用於 The Point 會員。星期一至五（公眾假期除外）即日電子消費滿 HK$200。" },
+          "minimumSpendHKD": 200,
+          "freeMinutes": 180,
+          "dayType": "weekday-except-holiday",
+          "sameDay": true
+        },
+        {
+          "title": { "en": "The Point weekend and holiday offer", "tc": "The Point 會員週末及假日優惠" },
+          "terms": { "en": "The Point members. HK$400 in same-day electronic spending, Saturdays, Sundays and public holidays.", "tc": "適用於 The Point 會員。星期六、日及公眾假期即日電子消費滿 HK$400。" },
+          "minimumSpendHKD": 400,
+          "freeMinutes": 120,
+          "dayType": "weekend-or-holiday",
+          "sameDay": true
+        }
+      ],
       "website": "https://www.moko.com.hk/about-moko/parking/",
       "sourceURL": "https://www.moko.com.hk/about-moko/parking/",
       "checkedOn": "2026-09-10",
@@ -236,6 +301,13 @@
       "nameTC": "時代廣場停車場",
       "operatorEN": "Times Square",
       "operatorTC": "時代廣場",
+      "entranceStreetEN": "Sharp Street East",
+      "entranceStreetTC": "霎東街",
+      "entranceNoteEN": "Enter on Sharp Street East. The exit is on Canal Road East.",
+      "entranceNoteTC": "由霎東街駛入，出口在堅拿道東。",
+      "entranceSourceURL": "https://www.timessquare.com.hk/en/parking",
+      "entranceCheckedOn": "2026-09-05",
+      "_note": "Entrance and exit streets from the operator information recorded for this ID in iOS/Sources/ParkingCore/Resources/curated_carparks.json on 2026-09-05. The operator page has not been rechecked for this update. No gate coordinates were published in that record.",
       "feeEN": "Monday to Friday: HK$18 per 30 min, 07:00–23:00; HK$8 per 30 min, 23:00–07:00. Saturday, Sunday and public holidays: HK$19 per 30 min, 07:00–23:00; HK$8 per 30 min overnight.",
       "feeTC": "星期一至五：07:00–23:00 每 30 分鐘 HK$18；23:00–07:00 每 30 分鐘 HK$8。星期六、日及公眾假期：07:00–23:00 每 30 分鐘 HK$19；通宵每 30 分鐘 HK$8。",
       "hoursEN": "Open 24 hours",
@@ -305,6 +377,22 @@
       "operatorTC": "MegaBox",
       "notesEN": "The operator publishes parking privileges but not an hourly rate. Complimentary parking: 3 hours for a single same-day HK$100 restaurant spend or HK$200 retail spend by electronic payment; 2 hours for two same-day CineArt or Mega Ice tickets; up to 5 hours a day.",
       "notesTC": "營運商公佈泊車優惠但未有公佈每小時收費。免費泊車：即日以電子貨幣單一消費，餐飲滿 HK$100 或零售滿 HK$200 享 3 小時；兩張即日 CineArt 戲票或 Mega Ice 門票享 2 小時；每日最多 5 小時。",
+      "parkingOffers": [
+        {
+          "title": { "en": "Restaurant spending", "tc": "餐飲消費優惠" },
+          "terms": { "en": "One qualifying same-day electronic restaurant purchase of HK$100. The operator lists a five-hour daily cap across parking privileges.", "tc": "即日單一合資格電子餐飲消費滿 HK$100。營運商列明每日泊車優惠合共最多 5 小時。" },
+          "minimumSpendHKD": 100,
+          "freeMinutes": 180,
+          "sameDay": true
+        },
+        {
+          "title": { "en": "Retail spending", "tc": "零售消費優惠" },
+          "terms": { "en": "One qualifying same-day electronic retail purchase of HK$200. The operator lists a five-hour daily cap across parking privileges.", "tc": "即日單一合資格電子零售消費滿 HK$200。營運商列明每日泊車優惠合共最多 5 小時。" },
+          "minimumSpendHKD": 200,
+          "freeMinutes": 180,
+          "sameDay": true
+        }
+      ],
       "website": "https://www.megabox.com.hk/en/carpark",
       "sourceURL": "https://www.megabox.com.hk/en/carpark",
       "checkedOn": "2026-09-10"

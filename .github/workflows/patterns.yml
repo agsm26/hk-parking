@@ -1,27 +1,34 @@
 # Records what the parking feeds say, twice an hour, forever.
 #
 # The app can tell you there are 14 spaces now; this is what lets it tell you
-# whether 14 is normal for a Friday evening. Each run folds one sample into one
-# bucket (day type x hour) and rewrites a single ~7 KB file, so the history
-# costs the repository about 150-300 KB a day.
+# whether 14 is normal for a Friday evening. Record at most one fresh reading
+# per location and hour each Hong Kong day. The second run fills missing
+# locations. Each update rewrites one day-type/hour file.
 #
 # GitHub disables scheduled workflows in a public repository after 60 days
 # without repository activity. The "patterns:" commits this job pushes count as
-# activity, so it keeps itself alive for as long as it keeps committing. The
-# last step turns the run red (GitHub then emails agsm26) once main has had no
-# commit for 3 days, long before that limit.
+# activity, so it keeps itself alive for as long as it keeps committing.
+# The final check measures the age of a dated observation, so an app release
+# cannot hide a stalled collector.
 # If it is ever disabled: Actions tab > patterns > "Enable workflow"
 # ("Run workflow" is hidden while it is disabled).
 name: patterns
 on:
+  # Sample on collector releases, without retriggering on history commits.
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/patterns.yml"
+      - "collect_patterns.mjs"
   schedule:
     # Twice an hour, away from the top of the hour: at :07 GitHub ran only about
     # 1 in 4 of the hourly runs, and some Hong Kong hours were never sampled.
-    - cron: "17,47 * * * *"   # UTC; the script converts to Hong Kong time
+    - cron: "24,54 * * * *"   # UTC; the script converts to Hong Kong time
   workflow_dispatch:
 
 permissions:
   contents: write
+  pages: write
 
 concurrency:
   group: patterns           # never let two runs write the same slice
@@ -29,6 +36,7 @@ concurrency:
 
 jobs:
   collect:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,9 +45,10 @@ jobs:
       - name: Sample the feeds
         run: node collect_patterns.mjs
       - name: Commit the slice
+        id: commit
         run: |
           if [ -z "$(git status --porcelain data/patterns)" ]; then
-            echo "nothing changed (the feeds gave nothing this hour)"; exit 0
+            echo "no new observations for this date and hour"; exit 0
           fi
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -47,18 +56,33 @@ jobs:
           git commit -m "patterns: $(date -u '+%Y-%m-%d %H:%M') UTC sample"
           # A person may have uploaded files in the meantime; rebase rather than clobber.
           for i in 1 2 3; do
-            git pull --rebase --autostash origin main && git push origin HEAD:main && exit 0
+            if git pull --rebase --autostash origin main && git push origin HEAD:main; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             sleep $((i * 5))
           done
           echo "could not push after 3 tries"; exit 1
-      - name: Alarm if main has gone quiet
-        # After a push, HEAD is that new commit; when the feeds gave nothing, it is
-        # the newest commit anyone made. Either way its age says how long main has
-        # been quiet.
+      - name: Request a Pages build
+        if: github.repository == 'agsm26/hk-parking' && (steps.commit.outputs.pushed == 'true' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # GitHub Pages does not build automatically for pushes by GITHUB_TOKEN.
+        # Keep the existing branch-based Pages source and request its build.
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+      - name: Check dated observation freshness
         run: |
-          age_h=$(( ( $(date +%s) - $(git log -1 --format=%ct HEAD) ) / 3600 ))
-          echo "newest commit on main is ${age_h} h old"
-          if [ "$age_h" -gt 72 ]; then
-            echo "::error::Nothing committed to main for ${age_h} hours. GitHub disables this schedule after 60 days without a commit: check the feeds and collect_patterns.mjs."
-            exit 1
-          fi
+          node --input-type=module <<'NODE'
+          import { readdirSync, readFileSync } from "node:fs";
+          const latest = readdirSync("data/patterns")
+            .filter(name => /^[0-2]-\d{2}\.json$/.test(name))
+            .map(name => JSON.parse(readFileSync("data/patterns/" + name, "utf8")))
+            .filter(slice => slice.version === 2 && slice.days?.length)
+            .map(slice => Date.parse(slice.at))
+            .filter(at => Number.isFinite(at) && at <= Date.now())
+            .reduce((max, at) => Math.max(max, at), 0);
+          if (!latest) throw new Error("No dated observations. Check the sample step for fresh feed rows and calendar coverage.");
+          const age = (Date.now() - latest) / 3600e3;
+          console.log(`Newest dated observation is ${age.toFixed(1)} hours old.`);
+          if (age > 72) throw new Error("No dated observations in 72 hours. Check the collector logs and data feeds.");
+          NODE

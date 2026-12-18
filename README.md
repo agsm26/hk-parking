@@ -17,7 +17,7 @@ its data snapshots (`data/`) are the same files.
 
 ```
 index.html      shell + styles          app.js   screen logic (fetch, store, draw)
-core.js         all decisions, unit-tested with `node --test tests/core.test.mjs`
+core.js         parking and search logic, unit-tested with `node --test tests/*.test.mjs`
 sw.js           offline shell + data    manifest.json / icons/   Home Screen install
 data/           osm_carparks.json, osm_entrances.json, curated_carparks.json
 vendor/         Leaflet 1.9.4 (BSD), self-hosted so nothing loads from a CDN
@@ -31,18 +31,24 @@ make-icons.py   redraws the icons (pure Python, no dependencies)
 | Transport Department one-stop feed | `api.data.gov.hk/v1/carpark-info-vacancy` (`data=info` in en_US and zh_TW every 6 h; `data=vacancy` every 60 s while open) | live spaces per vehicle class |
 | Transport Department meters | `resource.data.one.gov.hk/td/psiparkingspaces/…` (bays daily, occupancy every 2 min) | on-street meter sections |
 | Lands Department basemap (CSDI portal) | `mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/basemap/...` and `label/hk/{tc,en}` tiles | the map (free government service; OpenStreetMap tiles as automatic fallback) |
-| Address Lookup Service (OGCIO) | `www.als.gov.hk/lookup?q=…` | place search by building, estate or street name, Chinese or English (Nominatim as fallback) |
-| OpenStreetMap (ODbL) | bundled `data/osm_carparks.json`, `osm_entrances.json`; Nominatim fallback | every other car park and mall car park, vehicle entrances |
+| Address Lookup Service (OGCIO) | `www.als.gov.hk/lookup?q=…` | online address search by building, estate or street name, in Chinese or English |
+| OpenStreetMap (ODbL) | bundled `data/osm_carparks.json`, `osm_entrances.json`; optional Nominatim search | other car park locations, vehicle entrances and a fallback for online place search |
 | Transport Department meters, pre-built | bundled `data/meter_zones.json` (1.7 MB, from the 4.8 MB CSV) | first open is fast; the CSV itself is re-read once a week |
-| Operator pages | bundled `data/curated_carparks.json` | tariffs, hours, phone with source URL and check date (17 car parks) |
+| Operator and government sources | bundled `data/curated_carparks.json` | tariffs, hours, phone numbers and entrance guidance with source and check date |
 | 1823 holiday calendar | `www.1823.gov.hk/common/ical/en.json`, bundled as `data/holidays.json` | public holidays, for opening hours and rates that differ on them (`refresh_data.py --holidays`) |
 | District boundaries (OpenStreetMap) | via `enrich_osm.py`: a district for every OpenStreetMap car park, and `data/district_fixes.json` | the district filter; corrects the few feed car parks filed under the wrong district |
 
 All government endpoints send `Access-Control-Allow-Origin: *`, so the browser
-reads them directly. Every request has an 8 s timeout and one retry (60 s for
-the meter CSV); failures are kept in a ten-entry log under More ▸ Diagnostics. The last successful payloads are kept in IndexedDB and
-shown with their age when offline. A reading older than an hour is "no live
-data". Everything is bounded to Hong Kong (`core.js` → `HK`).
+reads them directly. Feed failures are kept in a ten-entry log under More ▸ Diagnostics.
+Car park and meter updates have separate timestamps and retain separate last
+successful readings in IndexedDB. The list and map identify which feed failed.
+A reading older than an hour is "no live data", including in detail and chat.
+
+Typing a destination searches bundled bilingual landmarks, districts and known
+car parks. Selecting **Search HK addresses online** submits the query to the
+government address service. If it fails or finds no match, **Search OpenStreetMap
+instead** submits one Hong Kong-bounded search to Nominatim. The app keeps
+short-lived online results in memory and excludes queries from its diagnostic log.
 
 Refresh everything with one command, every few months:
 
@@ -54,8 +60,8 @@ python3 refresh_data.py --check   # report only
 `refresh_data.py` rebuilds `data/meter_zones.json` from the Transport Department
 CSV and re-reads height, capacity, hours and operator tags from OpenStreetMap
 (`enrich_osm.py`), then lists the operator facts older than 180 days so you know
-which pages to re-read by hand. It never edits `curated_carparks.json`: those
-figures are copied from operator pages by a person, with the URL and date.
+which pages to re-read by hand. It never edits `curated_carparks.json`. Each
+record comes from the cited source and carries a check date.
 
 To rebuild the OpenStreetMap car park list itself (new car parks, not just new
 tags), run the native project's `Scripts/build_osm_carparks.py` and copy the
@@ -65,38 +71,85 @@ Phones only pick up a change when `sw.js` and `app.js` carry a new version.
 `publish.py` stamps one for you (it runs `bump.py`) whenever it publishes a file
 the app loads; run `python3 bump.py` yourself only when uploading by hand.
 
-## Typical availability
+## Backup parking, entrances and EV bays
 
-Nobody records what the parking feeds say minute to minute, so a count of 14
-tells you nothing about whether 14 is normal for a Friday evening.
-`.github/workflows/patterns.yml` runs `collect_patterns.mjs` twice an hour: it
-samples every place that publishes a private-car reading (about 1,600 — 474 car
-parks and 1,112 metered sections) and folds each into one bucket of day type ×
-hour of day.
+Find and the recommended car park’s details show a backup when another car
+park reports spaces and matches the active filters. The app reassesses the
+chosen car park before opening navigation. If the first choice fills up, the
+next refresh updates the recommendation and backup.
+
+The Entrance section gives the published approach street, source and check
+date where available. Hopewell Centre and Times Square have street-level
+guidance. Both use approximate navigation pins. A verified entrance pin
+requires a source for the gate’s coordinates as well as the approach street.
+An OpenStreetMap pin is shown as mapped. When several mapped entrances are
+nearby, navigation uses the car park’s approximate location.
+
+EV details show listed charger facilities, EV bay totals, and the age of
+reported vacancies. The feed provides no charger operating status. A vehicle
+profile that requires charging only gets recommendations with a listed
+charger, and sites reporting zero EV spaces are excluded.
+
+## Plan a stay
+
+Choose **Plan a stay** on Find and enter arrival and departure in Hong Kong
+time. The comparison sorts nearby private-car estimates for the whole stay.
+It accounts for partial billing units, overnight rates, published holidays
+and meter limits when those rules are known. Live counts remain on the Find
+cards and use the current feed. An expired plan drops out of Find after
+the planned departure.
+
+The planner shows conditional mall offers when the published conditions apply
+to the planned day. The details include the recorded allowance, spending
+rules, source and check date. It flags older terms for rechecking. The standard
+tariff estimate and its sort order stay independent of these offers because
+receipt eligibility and discounted billing need confirmation at the mall.
+
+## While parked and MTR transfers
+
+Saved shows the elapsed time and an estimated private-car bill using the rate
+card saved when the session began. Where a tariff gives a reliable next
+billing increment, Saved counts down to it. Floor or zone, bay and entrance
+notes stay on the device during an active session. An optional photo is resized
+and saved locally. Ending or replacing the session clears the photo and spot
+details. The text backup leaves out the photo.
+
+Use **Park near an MTR station** on Find to compare eligible car parks around
+one of seven pilot stations. Distances are straight-line estimates. Walking
+directions open in your maps app and use approximate station locations.
+Station exits, pedestrian access and transfer discounts require confirmation.
+
+## Historical availability
+
+`.github/workflows/patterns.yml` runs `collect_patterns.mjs` twice an hour. It
+keeps the first fresh report for each private-car parking location per Hong
+Kong date and hour. The second run fills gaps from the first. Confirmed public
+holidays and dates outside the bundled holiday calendar are excluded. Meter
+history needs a recent CSV timestamp and complete sensor coverage for the
+street section.
 
 ```
-data/patterns/index.json     ordered ids + which of the 72 hours exist yet
-data/patterns/<0-2>-<hh>.json  three bytes per id, base64: typical free, % tight, samples
+data/patterns/index.json       Ordered IDs and available day-type/hour files
+data/patterns/<0-2>-<hh>.json   Rolling averages and dated space/no-space observations
 ```
 
-The layout is positional so one hourly sample rewrites one ~7 KB file rather
-than the whole history — about 150–300 KB of repository growth a day. A bucket with
-fewer than three readings says nothing, and a car park with no live feed never
-gets a pattern at all, so the app stays silent rather than guessing. Buckets are
-a rolling average over the last 60 samples, so a car park that changes its
-habits is followed rather than frozen.
+The planned comparison shows historical availability up to 14 days ahead
+when there are at least four comparable dated observations in the preceding
+56 days and the most recent is no more than 14 days old. It shows the number
+of comparable days, the last observation date and whether confidence is low
+or moderate. Public holidays and older undated archives do not provide an
+arrival estimate. The separate Typical day chart uses recent rolling averages.
 
-Each car park's page shows a "Typical day" chart built from these slices:
-typical free spaces for every hour of weekdays, Saturdays or Sundays, with
-the easiest and hardest hours named. Its 24 slices are fetched when a page
-first needs them; hours with fewer than three readings stay empty.
+Run `node collect_patterns.mjs --dry` to inspect collection without writing data.
+The `patterns` workflow runs from `main` and fails if the archive has no dated
+observations or the newest is over 72 hours old. GitHub can disable scheduled
+workflows after 60 days of inactivity. Use **Actions → patterns → Enable
+workflow** if this happens.
 
-Run it by hand with `node collect_patterns.mjs --dry` (reports, writes nothing).
-GitHub disables a scheduled workflow after 60 days without any commit to the
-repository. The job's own commits count, so it only stops if it stops
-committing; its last step turns the run red (and GitHub emails agsm26) after 3
-days without a commit, long before that. If it is ever disabled: Actions tab ▸
-patterns ▸ **Enable workflow**.
+On `agsm26/hk-parking`, each successful sample push requests a branch-based
+Pages build. A manual run on `main` also requests a build, including when the
+collector already sampled that hour. Check both the workflow run and the
+corresponding dated slice on the live Pages site when verifying collection.
 
 ## Cost for your stay
 
@@ -141,7 +194,7 @@ sheet's Report button starts the same flow with the car park filled in.
 ## Test locally
 
 ```bash
-node --test tests/core.test.mjs          # logic (also runs on GitHub after every publish, .github/workflows)
+node --test tests/*.test.mjs             # logic (also runs in GitHub Actions)
 python3 -m http.server 8766              # then open http://localhost:8766/
 python3 publish.py --check               # what differs between this folder and GitHub (changes nothing)
 python3 check_deploy.py                  # every file on GitHub, live version
@@ -152,6 +205,13 @@ Query parameters for QA: `?lat=22.3193&lng=114.1694` fixes the position (skips
 GPS; London `?lat=51.5&lng=-0.13` shows the outside-Hong-Kong state),
 `?lang=en|tc`, `?tab=map|saved|vehicle|more`, `?cp=<id>` opens a detail.
 Geolocation needs https or localhost.
+
+Run the browser regression suites with Python Playwright and Chromium installed.
+The suites intercept requests with local fixtures and run without external services.
+
+```bash
+python3 -B -m unittest discover -s tests -p 'browser_*_test.py' -v
+```
 
 ## Publish (free, GitHub Pages)
 
