@@ -146,8 +146,10 @@ observations or the newest is over 72 hours old. GitHub can disable scheduled
 workflows after 60 days of inactivity. Use **Actions → patterns → Enable
 workflow** if this happens.
 
-On `agsm26/hk-parking`, each successful sample push requests a branch-based
-Pages build. A manual run on `main` also requests a build, including when the
+Collection also runs on pushes to `main` that update the collector or its
+workflow. Observations are saved even while GitHub Pages is disabled.
+When Pages is enabled on `agsm26/hk-parking`, each successful sample push
+requests a branch-based Pages build. A manual run on `main` also requests a build, including when the
 collector already sampled that hour. Check both the workflow run and the
 corresponding dated slice on the live Pages site when verifying collection.
 

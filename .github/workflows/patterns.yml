@@ -64,7 +64,10 @@ jobs:
           done
           echo "could not push after 3 tries"; exit 1
       - name: Request a Pages build
-        if: github.repository == 'agsm26/hk-parking' && (steps.commit.outputs.pushed == 'true' || github.event_name == 'workflow_dispatch')
+        if: >-
+          github.repository == 'agsm26/hk-parking' &&
+          github.event.repository.has_pages &&
+          (steps.commit.outputs.pushed == 'true' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
         # GitHub Pages does not build automatically for pushes by GITHUB_TOKEN.
