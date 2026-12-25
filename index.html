@@ -55,6 +55,8 @@ a{color:var(--accent)}
 #app{display:flex;flex-direction:column;min-height:100dvh}
 .panel{flex:1;display:none;padding:0 16px calc(140px + env(safe-area-inset-bottom));max-width:640px;width:100%;margin:0 auto}
 .panel.on{display:block}
+#launch-retry{animation:show-retry 4s step-end}
+@keyframes show-retry{from{visibility:hidden}to{visibility:visible}}
 .panel h1{font-size:30px;margin:14px 0 10px;letter-spacing:-.3px;padding-top:env(safe-area-inset-top)}
 #panel-map{padding:0;max-width:none}
 
@@ -295,7 +297,15 @@ body[data-screen="map"] .chat-fab{right:auto;left:12px}
 </head>
 <body>
 <div id="app">
-  <main id="panel-find" class="panel on" aria-labelledby="h-find"></main>
+  <main id="panel-find" class="panel on" aria-labelledby="h-find">
+    <!-- The first render replaces this. Keep a way back if a module fails to load. -->
+    <h1 id="h-find">搵車位 · Car Park HK</h1>
+    <p role="status">載入中… · Loading…</p>
+    <div id="launch-retry">
+      <p>未能開啟？請檢查網絡再試。<br>Having trouble opening the app? Check your connection and try again.</p>
+      <a class="primary" href="./">重新載入 · Reload</a>
+    </div>
+  </main>
   <section id="panel-map" class="panel" aria-label="Map">
     <div id="map" role="application" aria-label="Map of car parks"></div>
     <div class="map-top" id="map-top"></div>

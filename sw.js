@@ -8,7 +8,7 @@
 //
 // Bump VERSION whenever any shell file changes; our old cache is dropped on
 // activate and the page is told an update is ready.
-const VERSION = "2026-12-18c";
+const VERSION = "2026-12-25a";
 // Every cache this app has made starts with this, back to the first version
 // (5 Sep 2026). Keep it when renaming anything, or old caches are never cleaned.
 const CACHE_PREFIX = "carpark-shell-";
@@ -22,13 +22,23 @@ const SHELL_FILES = [
   "./data/holidays.json", "./data/district_fixes.json",
   "./icons/icon-192.png", "./icons/icon-512.png", "./icons/icon-maskable-512.png", "./icons/apple-touch-icon.png",
 ];
-const NETWORK_ONLY = ["api.data.gov.hk", "resource.data.one.gov.hk", "www.als.gov.hk", "mapapi.geodata.gov.hk", "tile.openstreetmap.org", "nominatim.openstreetmap.org"];
+const shellURLs = new Set(SHELL_FILES.map(path => new URL(path, self.location.href).href));
+const historyPath = new URL("./data/patterns/", self.location.href).pathname;
 
 // Straight from the server, never the browser's own copy: GitHub Pages lets a
 // browser keep a file for 10 minutes, so a phone that opened the app just
 // before a publish packed the old app.js into the new version and stayed on it.
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(SHELL).then((c) => c.addAll(SHELL_FILES.map((u) => new Request(u, { cache: "reload" })))));
+  e.waitUntil((async () => {
+    const cache = await caches.open(SHELL);
+    const request = path => new Request(path, { cache: "reload" });
+    const required = SHELL_FILES.filter(path => !path.startsWith("./data/"));
+    const snapshots = SHELL_FILES.filter(path => path.startsWith("./data/"));
+    // Keep the release together. Missing supplemental data can be fetched
+    // later and must not prevent the phone from installing a working shell.
+    await cache.addAll(required.map(request));
+    await Promise.allSettled(snapshots.map(path => cache.add(request(path))));
+  })());
 });
 
 self.addEventListener("activate", (e) => {
@@ -46,19 +56,31 @@ self.addEventListener("message", (e) => {
   if (e.data === "SKIP_WAITING") self.skipWaiting();
 });
 
-self.addEventListener("fetch", (e) => {
+async function serve(request, key, history) {
+  const cache = await caches.open(SHELL);
+  const cached = await cache.match(key);
+  // Replacing app.js and core.js independently can break imports on the
+  // next launch. Only a complete new worker install replaces cached code.
+  if (cached && !history) return cached;
+
+  // Hourly observations change independently of app releases.
+  let response;
+  try {
+    response = await fetch(request, { cache: "no-cache" });
+  } catch {
+    return cached || new Response("Offline", { status: 503 });
+  }
+  if (!response.ok) return cached || response;
+  await cache.put(key, response.clone()).catch(() => {});
+  return response;
+}
+
+self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
-  if (e.request.method !== "GET") return;
-  if (NETWORK_ONLY.some((h) => url.hostname.endsWith(h))) return;   // live data: straight to the network
-  if (url.origin !== self.location.origin) return;
-  // Shell and data: cache first, refresh in the background so the next open is current.
-  e.respondWith((async () => {
-    const cache = await caches.open(SHELL);
-    const cached = await cache.match(e.request, { ignoreSearch: true });
-    // "no-cache": ask the server whether the file changed (a cheap 304 when it hasn't) rather than trust the browser's copy.
-    const network = fetch(e.request.mode === "navigate" ? e.request.url : e.request, { cache: "no-cache" }).then((res) => { if (res.ok) cache.put(e.request, res.clone()); return res; }).catch(() => null);
-    if (cached) { e.waitUntil(network); return cached; }
-    const res = await network;
-    return res || new Response("Offline", { status: 503, headers: { "Content-Type": "text/plain" } });
-  })());
+  if (e.request.method !== "GET" || url.origin !== self.location.origin) return;
+  // Keep search coordinates out of the shared cache keys.
+  url.search = "";
+  url.hash = "";
+  const history = url.pathname.startsWith(historyPath);
+  if (history || shellURLs.has(url.href)) e.respondWith(serve(e.request, url.href, history));
 });

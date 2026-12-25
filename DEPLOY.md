@@ -162,18 +162,17 @@ hour by itself. Two things follow from that:
   `check_deploy.py` leave that folder alone on purpose, because GitHub is meant
   to be ahead of your copy there; run `python3 check_deploy.py --patterns` if
   you ever want to compare it.
-- It keeps itself alive: GitHub disables a scheduled workflow after 60 days
-  without a commit, and the job's own commits count. If it ever stops
-  committing (a feed or the script broken), its runs turn red after 3 days and
-  GitHub emails agsm26, which leaves plenty of time to fix it. If it does get
-  disabled, open
+- GitHub can disable scheduled workflows after 60 days of inactivity.
+  If the job is disabled, open
   https://github.com/agsm26/hk-parking/actions/workflows/patterns.yml and click
   **Enable workflow** (publishing a change does not restart it).
 
-To check it is alive: that same page should show a green run within the last
-few hours (it is scheduled twice an hour; GitHub skips some of those runs),
-and `data/patterns/index.json` should list
-a growing number of hours (72 once a full week has been seen).
+Check for a green **Scheduled** run within the last few hours. GitHub can
+delay or skip runs. On the [live status page](https://agsm26.github.io/hk-parking/data/patterns/status.json),
+look for a recent `checkedAt` with `trigger` set to `schedule`. A manual or
+push run checks the feeds but does not verify scheduling. `latestObservation`
+tracks actual history, which skips public holidays. The index can stay
+unchanged even when new dated observations are being recorded.
 
 ## If something is wrong on the phone
 

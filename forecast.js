@@ -1,6 +1,6 @@
 // Arrival estimates describe past private-car reports. They never consume
 // the current vacancy count or the undated rolling average in a v1 slice.
-import { base64ToBytes, bytesToBase64, dayType, hkDate, sliceFor } from "./core.js";
+import { base64ToBytes, bytesToBase64, dayType, decodeSlice, hkDate, PATTERN, sliceFor } from "./core.js";
 
 const DAY = 86400e3;
 export const HISTORY = { minimum: 4, retain: 8, days: 56, recent: 14, horizon: 14 };
@@ -35,6 +35,28 @@ export function decodeDay(row, slice, size) {
   }
   decoded.set(row, { d: row.d, size, bytes });
   return bytes;
+}
+
+// A slice's timestamp advances even if just one location reported. Once
+// dated observations exist, check each location before showing its average.
+export function recentPatterns(ids, slice, now) {
+  const at = Date.parse(slice?.at);
+  if (!Number.isFinite(at) || at > now || now - at > HISTORY.days * DAY) return {};
+  const averages = decodeSlice(ids, slice.d);
+  if (slice.version === 1) return averages;
+  if (slice.version !== 2 || !Array.isArray(slice.days) || slice.days.length > HISTORY.retain) return {};
+  const cutoff = hkDate(now - HISTORY.days * DAY);
+  const days = new Map();
+  for (const row of slice.days) {
+    const bytes = decodeDay(row, slice.slice, ids.length);
+    if (bytes && row.date >= cutoff && row.date <= hkDate(at)) days.set(row.date, bytes);
+  }
+  ids.forEach((id, index) => {
+    let count = 0;
+    for (const bytes of days.values()) if (statusAt(bytes, index)) count++;
+    if (count < PATTERN.minSamples) delete averages[id];
+  });
+  return averages;
 }
 
 const indexes = new WeakMap();

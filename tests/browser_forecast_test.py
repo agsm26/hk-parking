@@ -31,6 +31,12 @@ class ForecastTest(ParkingBrowserCase):
         self.page.locator("#dlg-departure").fill(f"{date}T{hour + 1}:00")
         self.page.locator("#dlg-ok").click()
 
+    def test_an_empty_history_day_finishes_loading(self):
+        self.open_find()
+        self.page.locator(PARK).click()
+        self.page.locator('[data-chartday="1"]').click()
+        expect(self.page.locator("#daychart")).to_contain_text("Not enough readings yet")
+
     def test_history_does_not_replace_live_vacancies(self):
         self.open_find()
         self.plan()

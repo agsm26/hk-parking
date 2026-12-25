@@ -4,7 +4,11 @@ import * as C from "./core.js";
 import { STATIONS, STATION_RADIUS_METRES, stationMatches, stationParking, stationPlace, stationWalk } from "./stations.js";
 import * as Trip from "./trip.js";
 import { parkingOffers } from "./offers.js";
-import { arrivalEstimate, arrivalText, dayStatus, HISTORY } from "./forecast.js";
+import * as Forecast from "./forecast.js";
+
+// Older workers may still serve the first V3 forecast module during this
+// update. Suppress the hourly chart until its per-location check is available.
+const { arrivalEstimate, arrivalText, dayStatus, HISTORY, recentPatterns = () => ({}) } = Forecast;
 
 // ---------------------------------------------------------------- config ----
 const FEEDS = {
@@ -14,7 +18,7 @@ const FEEDS = {
   meterOcc: "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv",
 };
 const REFRESH = { info: 6 * 3600e3, meters: 24 * 3600e3, metersSnapshot: 7 * 86400e3, vacancy: 60e3, meterVac: 120e3 };
-const APP_VERSION = "2026-12-18c";                       // stamped by bump.py together with sw.js
+const APP_VERSION = "2026-12-25a";                       // stamped by bump.py together with sw.js
 const REPO_URL = "https://github.com/agsm26/hk-parking";  // issue reports go here
 const FETCH_TIMEOUT = 8000;
 // Map tiles: the Lands Department basemap through the CSDI portal (free, no
@@ -382,22 +386,59 @@ function finishReport(send) {
 }
 
 // ---- base map layers with automatic fallback ----
+let onMapReturn = null;
+function watchBaseTiles(m, base) {
+  // Use the actual visible tiles, without separate probe requests. A small
+  // entrance map may have only two tiles. One missing edge tile is harmless.
+  const missing = new Set();
+  let timer;
+  function stop() { clearTimeout(timer); timer = null; }
+  function check() {
+    stop();
+    if (!missing.size || tileProvider !== "gov" || !m.hasLayer(base)) return;
+    const view = m.getContainer().getBoundingClientRect();
+    if (!S.online || !view.width || !view.height) {
+      // A hidden map has no measurable area. Recheck when it is visible
+      // instead of downloading another layer while the user is elsewhere.
+      if (m === map) onMapReturn = check;
+      return;
+    }
+    let blank = 0;
+    for (const tile of missing) {
+      const r = tile.getBoundingClientRect();
+      blank += Math.max(0, Math.min(view.right, r.right) - Math.max(view.left, r.left))
+             * Math.max(0, Math.min(view.bottom, r.bottom) - Math.max(view.top, r.top));
+    }
+    if (blank < view.width * view.height / 2) return;
+    tileProvider = "osm";
+    logError("mapapi.geodata.gov.hk", "base tiles failed or timed out, switched to OpenStreetMap");
+    for (const mm of [map, miniMap]) if (mm) relayer(mm);
+    toast(L_("Government map unavailable, using OpenStreetMap", "政府地圖暫時用唔到，改用 OpenStreetMap"));
+  }
+  base.on("tileloadstart", ({ tile }) => {
+    missing.add(tile);
+    timer ??= setTimeout(check, 6000);
+  });
+  base.on("tileload tileunload tileabort", ({ tile }) => {
+    missing.delete(tile);
+    if (!missing.size) stop();
+  });
+  // Leaflet fires load after all responses, including errors. Let it finish
+  // that callback before removing the layer. The timer handles hung requests.
+  base.on("load", () => { if (missing.size) queueMicrotask(check); });
+  base.on("remove", stop);
+}
 function addBaseLayers(m) {
   const p = TILES[tileProvider], layers = [L.tileLayer(p.base, { maxZoom: 19, attribution: p.attribution })];
   if (p.label) layers.push(L.tileLayer(p.label(S.lang), { maxZoom: 19 }));
+  if (tileProvider === "gov") watchBaseTiles(m, layers[0]);
   layers.forEach(l => l.addTo(m));
-  let errs = 0, loads = 0;
-  layers[0].on("tileload", () => { loads++; });
-  layers[0].on("tileerror", () => {
-    if (++errs >= 8 && loads === 0 && tileProvider === "gov") {
-      tileProvider = "osm"; logError("mapapi.geodata.gov.hk", "tiles failed, switched to OpenStreetMap");
-      for (const mm of [map, miniMap]) if (mm) relayer(mm);
-      toast(L_("Government map unavailable, using OpenStreetMap", "政府地圖暫時用唔到，改用 OpenStreetMap"));
-    }
-  });
-  return layers;
 }
-function relayer(m) { m.eachLayer(l => { if (l instanceof L.TileLayer) m.removeLayer(l); }); addBaseLayers(m); }
+function relayer(m) {
+  if (m === map && S.tab !== "map") { onMapReturn = () => relayer(m); return; }
+  m.eachLayer(l => { if (l instanceof L.TileLayer) m.removeLayer(l); });
+  addBaseLayers(m);
+}
 
 function originPoint() {
   if (S.origin.type === "place") { const c = S.origin.place?.coordinate; return c && C.inHK(c) ? c : null; }
@@ -426,11 +467,16 @@ function logError(url, msg) { S.errors = C.pushError(S.errors, { at: Date.now(),
 // Every network call goes through here: a hard timeout (a hung government
 // response used to freeze the refresh silently), one retry, and a local log
 // the user can read under More ▸ Diagnostics.
-async function fetchRaw(url, opts = {}) {
+async function fetchBody(url, read, opts = {}) {
   const { timeout = FETCH_TIMEOUT, retries = 1, quiet = false, ...init } = opts;
   for (let attempt = 0; ; attempt++) {
     const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), timeout);
-    try { const r = await fetch(url, { cache: "no-store", ...init, signal: ctl.signal }); if (!r.ok) throw new Error("HTTP " + r.status); return r; }
+    try {
+      const response = await fetch(url, { cache: "no-store", ...init, signal: ctl.signal });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      // Keep the timeout active until the body has arrived, including on slow mobile connections.
+      return await read(response);
+    }
     catch (e) {
       const msg = e.name === "AbortError" ? `timeout ${timeout / 1000}s` : (e.message || String(e));
       if (attempt >= retries || !S.online) { if (!quiet) logError(url, msg); throw new Error(msg); }
@@ -438,23 +484,29 @@ async function fetchRaw(url, opts = {}) {
     } finally { clearTimeout(timer); }
   }
 }
-async function fetchJSON(url, opts) { return (await fetchRaw(url, opts)).json(); }
-async function fetchText(url, opts) { return (await fetchRaw(url, opts)).text(); }
+const fetchJSON = (url, opts) => fetchBody(url, response => response.json(), opts);
+const fetchText = (url, opts) => fetchBody(url, response => response.text(), opts);
 
 async function loadStatic() {
-  if (S.static) return;
-  const optional = (path) => fetchJSON(path, { quiet: true }).catch(() => null);
-  const [osm, entrances, curated, holidays, districtFixes] = await Promise.all([fetchJSON("data/osm_carparks.json"), fetchJSON("data/osm_entrances.json"),
-    fetchJSON("data/curated_carparks.json"), optional("data/holidays.json"), optional("data/district_fixes.json")]);
-  S.static = { osm: C.osmCarParks(osm), entrances, curated, districtFixes };
-  S.holidays = Array.isArray(holidays?.dates) ? new Set(holidays.dates) : null;   // public holidays: opening hours and rates
+  // A missing supplement must not stop the live feed. Retry just the missing
+  // files on the next refresh, keeping the successful ones in memory.
+  const supplement = path => fetchJSON(path, { retries: 0 }).catch(() => null);
+  const [osm, entrances, curated, districtFixes, calendar] = await Promise.all([
+    S.static?.osm ?? supplement("data/osm_carparks.json").then(doc => doc && C.osmCarParks(doc)),
+    S.static?.entrances ?? supplement("data/osm_entrances.json"),
+    S.static?.curated ?? supplement("data/curated_carparks.json"),
+    S.static?.districtFixes ?? supplement("data/district_fixes.json"),
+    S.holidays ? null : supplement("data/holidays.json"),
+  ]);
+  S.static = { osm, entrances, curated, districtFixes };
+  if (Array.isArray(calendar?.dates)) S.holidays = new Set(calendar.dates);
 }
 
 function rebuildCarParks() {
   let list = C.mergeSameCarPark([...S.feed]);          // also folds twins in a feed cached before merging existed
   const ids = new Set(list.map(c => c.id));
   for (const z of S.meters.zones) if (!ids.has(z.id)) list.push(z);
-  if (S.static) { list = C.dedupe(list, S.static.osm); list = C.applyCurated(list, S.static.curated); list = C.attachEntrances(list, S.static.entrances); list = C.applyDistrictFixes(list, S.static.districtFixes); }
+  if (S.static) { list = C.dedupe(list, S.static.osm || []); list = C.applyCurated(list, S.static.curated); list = C.attachEntrances(list, S.static.entrances); list = C.applyDistrictFixes(list, S.static.districtFixes); }
   S.carparks = list;
   adoptMergedIds(list);
 }
@@ -526,7 +578,7 @@ async function loadPatterns() {
       if (have && !have.has(name)) return { inHours, map: {}, at: null };   // that hour has not been recorded yet
       try {
         const j = await fetchJSON(`data/patterns/${name}.json`, { timeout: 8000, retries: 0, quiet: true });
-        return { inHours, map: C.decodeSlice(S.patterns.ids, j?.d), at: j?.at || null };
+        return { inHours, map: recentPatterns(S.patterns.ids, j, now), at: j?.at || null };
       } catch { return { inHours, map: {}, at: null }; }
     }));
     S.patterns = { ids: S.patterns.ids, have, now: got[0].map, later: got.slice(1), key, at: got[0].at };
@@ -558,22 +610,22 @@ async function loadPatternDay(dt) {
     if (have && !have.has(name)) return null;                                    // not recorded yet
     try {
       const slice = await fetchJSON(`data/patterns/${name}.json`, { timeout: 8000, retries: 0, quiet: true });
-      return recentPattern(slice?.at) ? C.decodeSlice(S.patterns.ids, slice.d) : null;
+      return recentPatterns(S.patterns.ids, slice, Date.now());
     }
     catch { return null; }
   }));
-  if (day.some(Boolean)) patternDays[dt] = day;                                  // offline: try again next time
+  if (day.some(map => map && Object.keys(map).length)) patternDays[dt] = day;
   return day;
 }
 const DAY_TABS = () => [L_("Weekdays", "平日"), L_("Saturday", "星期六"), L_("Sunday", "星期日")];
 const DAY_WORDS = () => [L_("weekdays", "平日"), L_("Saturdays", "星期六"), L_("Sundays", "星期日")];
 const hourSpan = (h) => `${String(h).padStart(2, "0")}:00–${String(h + 1).padStart(2, "0")}:00`;
-function dayChartHTML(id) {
+function dayChartHTML(id, finished = false) {
   const today = C.dayType(Date.now()), dt = chartDay ?? today, names = DAY_TABS();
   const tabs = `<div class="seg daytabs" role="radiogroup" aria-label="${esc(L_("Day", "日子"))}">${names.map((n, i) =>
     `<button role="radio" aria-checked="${i === dt}" data-chartday="${i}">${esc(n)}</button>`).join("")}</div>`;
   const day = patternDays[dt];
-  if (!day) return tabs + `<p class="note">${esc(L_("Loading the typical day…", "載入緊平時嘅一日……"))}</p>`;
+  if (!day && !finished) return tabs + `<p class="note">${esc(L_("Loading the typical day…", "載入緊平時嘅一日……"))}</p>`;
   const prof = C.dayProfile(day, id);
   if (prof.recorded < 3) return tabs + `<p class="note">${esc(L_(`Not enough readings yet for ${DAY_WORDS()[dt]}. This fills in as the hourly history grows.`, `${names[dt]}未有足夠紀錄，會隨住每小時紀錄慢慢填滿。`))}</p>`;
   const nowH = dt === today ? C.hourOf(Date.now()) : null;
@@ -595,7 +647,11 @@ function dayChartHTML(id) {
 function showDayChart(id) {
   const dt = chartDay ?? C.dayType(Date.now());
   if (patternDays[dt] || !$("daychart")) return;
-  loadPatternDay(dt).then(() => { if (sheetFor === id && $("daychart")) $("daychart").innerHTML = dayChartHTML(id); });
+  loadPatternDay(dt).then(() => {
+    if (sheetFor === id && $("daychart") && dt === (chartDay ?? C.dayType(Date.now()))) {
+      $("daychart").innerHTML = dayChartHTML(id, true);
+    }
+  });
 }
 
 let vacancyCacheLoaded = false;
@@ -641,6 +697,10 @@ async function refreshVacancyFeed(feed, url, interval, force, read) {
 async function loadVacancy(force) {
   await restoreVacancy();
   const { carparks, meters } = S.vacancyFeeds;
+  if (!S.online) {
+    S.vac = { ...carparks.readings, ...meters.readings };
+    return;
+  }
   const changes = await Promise.all([
     refreshVacancyFeed(carparks, FEEDS.vacancy, REFRESH.vacancy, force, async () => {
       const data = await fetchJSON(FEEDS.vacancy, { quiet: true });
@@ -665,9 +725,8 @@ async function refresh(force = false) {
   if (!S.carparks.length) S.phase = "loading";
   render();
   try {
-    await loadStatic();
     loadPatterns().then(got => { if (got) render(); });   // a bonus: never hold the list for it, but do show it when it lands
-    await loadInfo(all);
+    await Promise.all([loadStatic(), loadInfo(all)]);
     rebuildCarParks(); rerank(); render();
     await loadMeters(all);
     rebuildCarParks();
@@ -1688,9 +1747,16 @@ function pickSearch(v) {
 // --------------------------------------------------------------- map -----
 let map = null, markerLayer = null, meLayer = null, mapSpan = 0.03, mapCentred = false;
 function ensureMap() {
-  if (map) return;
+  if (map) {
+    const resume = onMapReturn;
+    onMapReturn = null;
+    resume?.();
+    return;
+  }
   const b = L.latLngBounds([C.HK.minLat, C.HK.minLng], [C.HK.maxLat, C.HK.maxLng]);
-  map = L.map("map", { preferCanvas: true, zoomControl: false, maxBounds: b, maxBoundsViscosity: 1.0, minZoom: 10, maxZoom: 19 }).setView([C.HK.centre.lat, C.HK.centre.lng], 11);
+  const origin = originPoint(), centre = origin || C.HK.centre;
+  mapCentred = !!origin;
+  map = L.map("map", { preferCanvas: true, zoomControl: false, maxBounds: b, maxBoundsViscosity: 1.0, minZoom: 10, maxZoom: 19 }).setView([centre.lat, centre.lng], origin ? 16 : 11);
   addBaseLayers(map);
   markerLayer = L.layerGroup().addTo(map); meLayer = L.layerGroup().addTo(map);
   let t; map.on("moveend zoomend", () => { clearTimeout(t); t = setTimeout(paintMarkers, 150); });
@@ -2015,25 +2081,34 @@ for (const ev of ["gesturestart", "gesturechange"]) document.addEventListener(ev
   document.documentElement.lang = S.lang === "en" ? "en-HK" : "zh-HK";
   const h = location.hash.slice(1);
   if (TABS.some(t => t[0] === h)) S.tab = h;
+  if (!TABS.some(t => t[0] === S.tab)) S.tab = "find";
   for (const p of document.querySelectorAll(".panel")) p.classList.toggle("on", p.id === "panel-" + S.tab);
   document.body.dataset.screen = S.tab; chatLabels();
   $("chat-in").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); chatSend(); } });   // Enter sends; an IME's Enter commits the characters instead
   render();
+  // Install offline support before waiting on location or either government feed.
+  if ("serviceWorker" in navigator && location.protocol !== "file:") {
+    navigator.serviceWorker.register("sw.js").then(reg => {
+      reg.addEventListener("updatefound", () => {
+        const worker = reg.installing;
+        worker?.addEventListener("statechange", () => {
+          if (worker.state === "installed" && navigator.serviceWorker.controller) {
+            toast(L_("Update ready. Reopen the app to use it.", "有更新，重開 app 即可使用。"));
+          }
+        });
+      });
+    }).catch(error => logError("sw.js", error.message));
+  }
   if (S.origin.type === "current" && !S.fixed && S.onboarded) startGeo();   // first run explains before the permission prompt
   if (S.session) scheduleReminder();
-  await refresh(false);
-  checkArrival();   // reopening the app inside the car park you drove to counts as arriving
-  if (h.startsWith("cp/")) openDetail(decodeURIComponent(h.slice(3)));
-  else if (qs.get("cp")) openDetail(qs.get("cp"));
   setInterval(() => { if (!document.hidden) refresh(false); }, REFRESH.vacancy);
   setInterval(() => {
     if (!document.hidden && (S.tab === "find" || S.tab === "map" || sheetFor)) {
       rerank(); render();
     }
   }, 30e3);
-  if ("serviceWorker" in navigator && location.protocol !== "file:") {
-    navigator.serviceWorker.register("sw.js").then(reg => {
-      reg.addEventListener("updatefound", () => { const w = reg.installing; w && w.addEventListener("statechange", () => { if (w.state === "installed" && navigator.serviceWorker.controller) { toast(L_("Update ready. Reopen the app to use it.", "有更新，重開 app 即可使用。")); } }); });
-    }).catch(() => {});
-  }
+  await refresh(false);
+  checkArrival();   // reopening the app inside the car park you drove to counts as arriving
+  if (h.startsWith("cp/")) openDetail(decodeURIComponent(h.slice(3)));
+  else if (qs.get("cp")) openDetail(qs.get("cp"));
 })();

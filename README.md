@@ -131,6 +131,7 @@ street section.
 ```
 data/patterns/index.json       Ordered IDs and available day-type/hour files
 data/patterns/<0-2>-<hh>.json   Rolling averages and dated space/no-space observations
+data/patterns/status.json      Last recorded feed check, trigger and archive freshness
 ```
 
 The planned comparison shows historical availability up to 14 days ahead
@@ -141,14 +142,19 @@ or moderate. Public holidays and older undated archives do not provide an
 arrival estimate. The separate Typical day chart uses recent rolling averages.
 
 Run `node collect_patterns.mjs --dry` to inspect collection without writing data.
-The `patterns` workflow runs from `main` and fails if the archive has no dated
-observations or the newest is over 72 hours old. GitHub can disable scheduled
+The `patterns` workflow runs from `main`. It fails if the calendar is missing
+or neither feed supplies fresh same-hour readings. Missing dated observations
+or history older than 72 hours fail the check on ordinary days. On a confirmed
+holiday this produces a warning and leaves regular history unchanged.
+The status file records new samples and the first scheduled check per hour.
+Only a recent `"trigger":"schedule"` confirms a scheduled run. See
+`latestObservation` for the age of the actual history. GitHub can disable scheduled
 workflows after 60 days of inactivity. Use **Actions → patterns → Enable
 workflow** if this happens.
 
 Collection also runs on pushes to `main` that update the collector or its
 workflow. Observations are saved even while GitHub Pages is disabled.
-When Pages is enabled on `agsm26/hk-parking`, each successful sample push
+When Pages is enabled on `agsm26/hk-parking`, each successful collector push
 requests a branch-based Pages build. A manual run on `main` also requests a build, including when the
 collector already sampled that hour. Check both the workflow run and the
 corresponding dated slice on the live Pages site when verifying collection.

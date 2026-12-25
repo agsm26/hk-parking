@@ -28,6 +28,8 @@ def fixture(name):
 
 
 class ParkingBrowserCase(unittest.TestCase):
+    service_workers = "block"
+
     @classmethod
     def setUpClass(cls):
         playwright = sync_playwright().start()
@@ -46,10 +48,11 @@ class ParkingBrowserCase(unittest.TestCase):
         self.outage = None
         self.errors = []
         context = self.browser.new_context(
-            viewport={"width": 390, "height": 844}, service_workers="block", reduced_motion="reduce"
+            viewport={"width": 390, "height": 844}, service_workers=self.service_workers, reduced_motion="reduce"
         )
         self.addCleanup(context.close)
         context.route("**/*", self.respond)
+        self.addCleanup(context.unroute_all, behavior="wait")
         self.page = context.new_page()
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.clock.install(time=START.replace(" ", "T") + "+08:00")

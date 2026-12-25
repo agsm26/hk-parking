@@ -2,8 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeSlice, encodeSlice, parseHKTime as hk } from "../core.js";
-import { foldHistory, sampleFeeds } from "../collect_patterns.mjs";
-import { arrivalEstimate, arrivalText } from "../forecast.js";
+import { collectionReport, foldHistory, publishReport, sampleFeeds } from "../collect_patterns.mjs";
+import { arrivalEstimate, arrivalText, dayStatus, recentPatterns } from "../forecast.js";
 
 const holidays = new Set(["2026-01-01", "2026-10-01", "2027-01-01"]);
 const dates = ["2026-08-20", "2026-08-21", "2026-08-24", "2026-08-25",
@@ -23,6 +23,20 @@ function history(counts) {
   });
   return { ids: index.ids, slice, now, arrival, holidays };
 }
+
+test("an unrelated update cannot revive a stale car park in the typical-hour chart", () => {
+  const { slice } = history([1, 1, 1, 1]);
+  const ids = ["12", "missing"];
+  const average = { typ: 10, tight: 0, n: 20 };
+  slice.d = encodeSlice(ids, { "12": average, missing: average });
+  assert.deepEqual(recentPatterns(ids, slice, now), { "12": average });
+  const twoDates = slice.days.slice(0, 2);
+  slice.days = [...twoDates, twoDates[0]];
+  assert.deepEqual(recentPatterns(ids, slice, now), {});
+  slice.version = 1;
+  assert.deepEqual(recentPatterns(ids, slice, now).missing, average);
+  assert.deepEqual(recentPatterns(ids, slice, now + 60 * 86400e3), {});
+});
 
 test("collector accepts only fresh same-hour private-car readings and dated meter snapshots", () => {
   const time = "2026-09-02 17:02";
@@ -69,6 +83,57 @@ test("a repeated run fills holes without double-counting, losing IDs or promotin
   assert.throws(() => foldHistory(index, { ...first.slice, days: [{ date: "2026-08-20", d: "bad" }] },
     sample, hk(time), holidays), /Invalid dated/);
   assert.equal(foldHistory(index, prev, sample, hk(time), new Set(["2026-09-02"])), null);
+});
+
+test("holiday checks with an old archive leave history untouched until the first eligible hour", () => {
+  const calendar = new Set(["2026-12-25", "2026-12-26"]);
+  const latest = hk("2026-12-18 15:24");
+  for (const date of ["2026-12-25", "2026-12-26", "2026-12-27"]) {
+    const time = date + " 00:24", at = hk(time);
+    const sample = samples(time, parking("12", 1, time));
+    const update = foldHistory(empty, null, sample, at, calendar);
+    const report = collectionReport(at, dayStatus(date, calendar), sample, update?.added ?? 0,
+      update ? at : latest, "schedule", "178");
+    assert.equal(report.hkDate, date);
+    assert.equal(report.trigger, "schedule");
+    assert.equal(report.run, 178);
+    assert.equal(report.carParks, 1);
+    if (date === "2026-12-27") {
+      assert.deepEqual(update.slice.days.map(row => row.date), [date]);
+      assert.equal(report.added, 1);
+      assert.equal(report.stale, false);
+    } else {
+      assert.equal(update, null);
+      assert.equal(report.added, 0);
+      assert.equal(report.latestObservation, new Date(latest).toISOString());
+      assert.equal(report.stale, true);
+    }
+  }
+});
+
+test("the holiday exception still rejects dead feeds, missing calendars and stale ordinary days", () => {
+  const sample = new Map([["meter:test", {}]]);
+  assert.throws(() => collectionReport(now, "holiday", new Map(), 0, now), /No fresh/);
+  assert.throws(() => collectionReport(now, "calendar", sample, 0, now), /calendar/);
+  for (const old of [0, now - 72 * 3600e3 - 1]) {
+    assert.throws(() => collectionReport(now, "normal", sample, 0, old), /72 hours/);
+  }
+  const report = collectionReport(now, "normal", sample, 0, now - 72 * 3600e3);
+  assert.equal(report.meterZones, 1);
+  assert.equal(report.carParks, 0);
+});
+
+test("the first automatic check is visible even after a manual run, without redundant builds", () => {
+  const sample = new Map([["12", {}]]);
+  const check = (trigger, minutes) => collectionReport(now + minutes * 60e3, "holiday", sample, 0, now, trigger);
+  const first = check("schedule", 24), second = check("schedule", 54);
+  assert.ok(publishReport(first, null));
+  assert.ok(publishReport(first, check("push", 10)));
+  assert.ok(publishReport(first, check("workflow_dispatch", 10)));
+  assert.ok(!publishReport(second, first));
+  assert.ok(publishReport(second, { ...first, meterZones: 100 }));
+  assert.ok(publishReport({ ...second, day: "normal", added: 1 }, first));
+  assert.ok(publishReport(check("schedule", 84), first));
 });
 
 test("arrival reports observed days, frequency, source and age independently of current availability", () => {
