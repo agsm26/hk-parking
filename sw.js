@@ -8,7 +8,7 @@
 //
 // Bump VERSION whenever any shell file changes; our old cache is dropped on
 // activate and the page is told an update is ready.
-const VERSION = "2026-12-29a";
+const VERSION = "2026-12-29b";
 // Every cache this app has made starts with this, back to the first version
 // (5 Sep 2026). Keep it when renaming anything, or old caches are never cleaned.
 const CACHE_PREFIX = "carpark-shell-";

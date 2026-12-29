@@ -202,7 +202,7 @@ tariffs; 4 had no private-car price and 165 OpenStreetMap car parks say only
 
 ## Assistant (💬)
 
-The chat button on every tab (and More ▸ Ask or report) opens an assistant
+The floating chat button or **More ▸ Ask or report** opens an assistant
 that answers plain questions about a car park and takes error reports. There
 is no model and no server behind it: `chatIntents` in `core.js` reads the
 message for what is asked (fees, height limit, hours, EV charging, spaces now,

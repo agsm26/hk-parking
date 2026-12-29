@@ -42,6 +42,8 @@ class HealthTest(ParkingBrowserCase):
         expect(self.health).to_contain_text("Meters · data too old")
         expect(self.health).to_contain_text("6 / 24")
         expect(self.health.locator(".coverage i")).to_have_count(6)
+        expect(self.page.locator("#chat-fab")).to_be_hidden()
+        expect(self.page.locator('#panel-more [data-act="chat"]')).to_be_visible()
         self.assertTrue(self.health.evaluate("el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth"))
         self.report.update(trigger="schedule", run=194, meterZones=998, feeds={}, hoursLast24=7)
         self.refresh.click()
@@ -54,6 +56,8 @@ class HealthTest(ParkingBrowserCase):
         self.page.context.set_offline(True)
         expect(self.health).to_contain_text("離線")
         expect(self.health.locator(".good")).to_have_count(0)
+        self.page.locator('#panel-more [data-act="chat"]').click()
+        expect(self.page.locator("#chat-in")).to_be_visible()
 
     def test_unknown_status_old_schema_and_failed_refresh(self):
         self.report["hoursLast24"] = 25
