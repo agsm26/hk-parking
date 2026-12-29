@@ -1,4 +1,4 @@
-# Records what the parking feeds say, twice an hour, forever.
+# Request two checks an hour. GitHub may delay or skip scheduled events.
 #
 # The app can tell you there are 14 spaces now; this is what lets it tell you
 # whether 14 is normal for a Friday evening. Record at most one fresh reading
@@ -6,8 +6,7 @@
 # locations. Each update rewrites one day-type/hour file.
 #
 # GitHub disables scheduled workflows in a public repository after 60 days
-# without repository activity. The "patterns:" commits this job pushes count as
-# activity, so it keeps itself alive for as long as it keeps committing.
+# without repository activity. Watch the last published scheduled check.
 # The collector checks fresh inputs separately from the age of the archive.
 # Holiday runs publish feed health without adding regular-day observations.
 # If it is ever disabled: Actions tab > patterns > "Enable workflow"
@@ -20,10 +19,15 @@ on:
     paths:
       - ".github/workflows/patterns.yml"
       - "collect_patterns.mjs"
+      - "core.js"
+      - "forecast.js"
+      - "data/holidays.json"
+      - "data/meter_zones.json"
   schedule:
     # Leave the second pass time to start before the hour rolls over.
     # The collector accepts only readings from the current Hong Kong hour.
-    - cron: "13,43 * * * *"
+    - cron: "13 * * * *"
+    - cron: "43 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -38,6 +42,7 @@ jobs:
   collect:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       # A queued event may predate the previous run's data commit.
       - uses: actions/checkout@v4
@@ -46,6 +51,22 @@ jobs:
         with: { node-version: 22 }
       - name: Sample the feeds
         run: node collect_patterns.mjs
+      - name: Summarize coverage
+        run: |
+          node --input-type=module <<'JS' >> "$GITHUB_STEP_SUMMARY"
+          import { readFileSync } from "node:fs";
+          const report = JSON.parse(readFileSync("data/patterns/status.json", "utf8"));
+          if (report.run !== Number(process.env.GITHUB_RUN_NUMBER)) {
+            console.log("No new readings or changes to publish. See the feed checks in this run.");
+          } else {
+            console.log("### Forecast collector");
+            console.log("Last scheduled check", report.lastScheduledAt ?? "unknown", "\n");
+            console.log("Hours sampled", report.hoursLast24, "of 24. Observations added", report.added, "\n");
+            for (const [name, feed] of Object.entries(report.feeds)) {
+              console.log("-", name, feed.reason, "·", feed.eligible, "eligible ·", feed.attempts, "attempts ·", feed.hoursLast24, "hours sampled");
+            }
+          }
+          JS
       - name: Commit observations and collector status
         id: commit
         run: |
@@ -76,4 +97,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # GitHub Pages does not build automatically for pushes by GITHUB_TOKEN.
         # Keep the existing branch-based Pages source and request its build.
-        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent
+        run: |
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" --silent; then
+              exit 0
+            fi
+          done
+          echo "::error::Observations were committed but the Pages build request failed."
+          exit 1

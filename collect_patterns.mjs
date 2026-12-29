@@ -1,65 +1,157 @@
 // node collect_patterns.mjs [--dry]
 // Scheduled twice an hour. Each site contributes at most one fresh observation
 // per Hong Kong date and hour. On the second run we fill gaps in the first.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import * as C from "./core.js";
 import { HISTORY, dayStatus, decodeDay, statusAt } from "./forecast.js";
 
 const DIR = "data/patterns";
 const dateOf = ms => new Date(ms).toISOString();
+const HOUR = 3600e3;
+const FEEDS = {
+  carParks: "https://api.data.gov.hk/v1/carpark-info-vacancy?data=vacancy",
+  meterZones: "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv",
+};
 
-async function get(url, asText = false) {
-  for (let i = 1; ; i++) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(90e3), redirect: "error", headers: { "User-Agent": "carparkhk-patterns" } });
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      if (asText) return { csv: await r.text(), modified: Date.parse(r.headers.get("last-modified")) };
-      return await r.json();
-    } catch (e) { if (i >= 3) throw e; await new Promise(r => setTimeout(r, 2000 * i)); }
-  }
+function timestampReason(at, now, received = now) {
+  if (at == null) return "missing_timestamp";
+  if (!Number.isFinite(at)) return "invalid_timestamp";
+  if (at > now || at > received) return "future";
+  if (now - at > C.FRESH.live) return "stale";
+  return C.sliceFor(at) === C.sliceFor(now) ? "ok" : "previous_hour";
 }
-
-const fresh = (at, now) => Number.isFinite(at) && at <= now && now - at <= C.FRESH.live && C.sliceFor(at) === C.sliceFor(now);
+const fresh = (at, now) => timestampReason(at, now) === "ok";
 
 // A live card can show the known bays. For history, an absent or unreadable
 // sensor must not silently turn a partially observed section into a full one.
 function completeSections(csv, index) {
   const rows = C.parseCSV(csv);
   const header = rows.findIndex(r => r.includes("ParkingSpaceId"));
-  if (header < 0) return {};
+  if (header < 0) return null;
   const keys = rows[header].map(s => s.trim());
   const id = keys.indexOf("ParkingSpaceId"), meter = keys.indexOf("ParkingMeterStatus"), occupancy = keys.indexOf("OccupancyStatus");
+  if (meter < 0 || occupancy < 0) return null;
   const known = new Map();
   for (const row of rows.slice(header + 1)) {
     const bay = row[id]?.trim(), state = row[meter]?.trim();
     const valid = state === "NU" || (state === "N" && ["V", "O"].includes(row[occupancy]?.trim()));
     if (bay) known.set(bay, valid && !known.has(bay));
   }
-  return Object.fromEntries(Object.entries(index).filter(([, bays]) => bays.every(bay => known.get(bay))));
+  const complete = Object.fromEntries(Object.entries(index).filter(([, bays]) => bays.length && bays.every(bay => known.get(bay))));
+  return { complete, validRows: [...known.values()].filter(Boolean).length, rows: known.size };
+}
+
+function carReadings(now, vacancy, samples, received) {
+  if (!Array.isArray(vacancy?.results)) return { reason: "invalid_data" };
+  if (!vacancy.results.length) return { reason: "empty" };
+  const safe = vacancy.results.filter(r => {
+    const id = String(r?.park_Id ?? r?.parkId ?? "").trim();
+    return /^[A-Za-z0-9_-]+$/.test(id) && !(id in Object.prototype);
+  });
+  let validRows = 0, latest = null, accepted = null;
+  for (const [id, byType] of Object.entries(C.normalizeVacancy(safe))) {
+    const r = byType.privateCar;
+    if (r?.hasSpace == null) continue;
+    validRows++;
+    if (Number.isFinite(r.updatedAt) && (latest == null || r.updatedAt > latest)) latest = r.updatedAt;
+    if (timestampReason(r.updatedAt, now, received) !== "ok") continue;
+    samples.set(id, r);
+    if (accepted == null || r.updatedAt > accepted) accepted = r.updatedAt;
+  }
+  const at = accepted ?? latest;
+  return { validRows, at, reason: !validRows ? "no_readings" : timestampReason(at, now, received) };
+}
+
+function meterReadings(now, meters, index, samples, received) {
+  // A bay's OccupancyDateChanged is the last transition, not a timestamp
+  // for the CSV. A repeated download is not evidence of a new observation.
+  const at = meters?.modified;
+  if (!index || !Object.keys(index).length) return { at, reason: "no_index" };
+  if (!meters?.csv?.trim()) return { at, reason: "empty" };
+  const sections = completeSections(meters.csv, index);
+  if (!sections) return { at, reason: "invalid_data" };
+  const { complete, validRows, rows } = sections;
+  const counts = { at, validRows, completeZones: Object.keys(complete).length };
+  if (!rows) return { ...counts, reason: "empty" };
+  const reason = timestampReason(at, now, received);
+  if (reason !== "ok") return { ...counts, reason };
+  if (!counts.completeZones) return { ...counts, reason: "incomplete" };
+  const before = samples.size;
+  for (const [id, byType] of Object.entries(C.meterReadings(meters.csv, complete, at))) {
+    const r = byType.privateCar;
+    if (id.startsWith("meter:") && r?.hasSpace != null) samples.set(id, r);
+  }
+  return { ...counts, reason: samples.size > before ? "ok" : "no_active_bays" };
 }
 
 export function sampleFeeds(now, vacancy, meters, index) {
   const samples = new Map();
-  const rows = Array.isArray(vacancy?.results) ? vacancy.results : [];
-  const safe = rows.filter(r => {
-    const id = String(r?.park_Id ?? r?.parkId ?? "").trim();
-    return /^[A-Za-z0-9_-]+$/.test(id) && !(id in Object.prototype);
-  });
-  for (const [id, byType] of Object.entries(C.normalizeVacancy(safe))) {
-    const r = byType.privateCar;
-    if (fresh(r?.updatedAt, now) && r.hasSpace != null) samples.set(id, r);
-  }
-  // A bay's OccupancyDateChanged is the last transition, not a timestamp
-  // for the CSV. A repeated download is not evidence of a new observation.
-  if (index && fresh(meters?.modified, now)) {
-    const complete = completeSections(meters.csv, index);
-    for (const [id, byType] of Object.entries(C.meterReadings(meters.csv, complete, meters.modified))) {
-      const r = byType.privateCar;
-      if (id.startsWith("meter:") && r?.hasSpace != null) samples.set(id, r);
-    }
-  }
+  carReadings(now, vacancy, samples);
+  meterReadings(now, meters, index, samples);
   return samples;
+}
+
+// A transport error and a 200 with an unusable timestamp share the same
+// three-attempt cap. Keep only diagnostic counts/times, never response bodies
+// or arbitrary exception messages, in public logs and status.json.
+async function fetchFeed(name, fetcher, clock) {
+  const start = clock();
+  let data, error, httpStatus = null;
+  try {
+    const r = await fetcher(FEEDS[name], {
+      signal: AbortSignal.timeout(30e3), redirect: "error", cache: "no-cache",
+      headers: { "User-Agent": "carparkhk-patterns" },
+    });
+    httpStatus = r.status;
+    if (!r.ok) error = "http_error";
+    else if (name === "meterZones") {
+      const header = r.headers.get("last-modified")?.trim();
+      data = { csv: await r.text(), modified: header ? Date.parse(header) : null };
+    } else data = await r.json();
+  } catch (e) {
+    error = e.name === "TimeoutError" || e.name === "AbortError" ? "timeout" :
+      e.name === "SyntaxError" ? "invalid_data" : "network_error";
+  }
+  const received = clock();
+  return { data, error, httpStatus, received, elapsed: Math.max(0, received - start) };
+}
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+export async function fetchSamples(index, { fetcher = fetch, clock = Date.now, wait = pause } = {}) {
+  const names = Object.keys(FEEDS);
+  const state = Object.fromEntries(names.map(name => [name, { attempts: 0, durationMs: 0 }]));
+  let pending = names;
+  while (pending.length) {
+    await Promise.all(pending.map(async name => {
+      const s = state[name];
+      s.response = await fetchFeed(name, fetcher, clock);
+      s.attempts++;
+      s.durationMs += s.response.elapsed;
+    }));
+    // Recheck BOTH feeds against one final timestamp after each wait. A
+    // previously good reading may now be stale or belong to the prior hour.
+    const now = clock(), samples = new Map(), feeds = {};
+    pending = [];
+    for (const name of names) {
+      const s = state[name], before = samples.size;
+      const { data, error, httpStatus, received } = s.response;
+      const { at, reason, ...counts } = error ? { reason: error }
+        : name === "carParks" ? carReadings(now, data, samples, received) : meterReadings(now, data, index, samples, received);
+      const age = time => Number.isFinite(at) ? Math.floor((time - at) / 1000) : null;
+      feeds[name] = {
+        reason, firstReason: s.firstReason, attempts: s.attempts, durationMs: s.durationMs, httpStatus,
+        receivedAt: dateOf(received), sourceAt: Number.isFinite(at) ? dateOf(at) : null,
+        ageAtReceiptSeconds: age(received), ageSeconds: age(now), ...counts, eligible: samples.size - before,
+      };
+      if (reason !== "ok" && reason !== "no_index" && s.attempts < 3) {
+        s.firstReason ??= reason;
+        pending.push(name);
+      }
+    }
+    if (!pending.length) return { now, samples, feeds };
+    await wait(5000 * Math.max(...pending.map(name => state[name].attempts)));
+  }
 }
 
 function readFile(path) {
@@ -119,30 +211,50 @@ export function foldHistory(index, prev, samples, now, holidays) {
   };
 }
 
-// Only actual dated observations advance the archive clock. Status reports,
-// old rolling averages and changes to the index are not evidence of a sample.
-function latestObservation(now) {
+// Count the current HK hour and the preceding 23. A slice represents exactly
+// one hour of the day, so only its latest date can fall in this window. Count
+// both free and full readings, never undated averages or empty rows.
+export function archiveSummary(now, index, getSlice) {
+  const first = Math.floor(now / HOUR) - 23;
+  const all = new Set(), carParks = new Set(), meterZones = new Set();
   let latest = 0;
-  for (const file of readdirSync(DIR)) {
-    if (!/^[0-2]-\d{2}\.json$/.test(file)) continue;
-    const slice = readFile(DIR + "/" + file);
-    if (slice?.version !== 2 || !slice.days?.length) continue;
+  for (const name of index.slices) {
+    if (!/^[0-2]-\d{2}$/.test(name)) continue;
+    const slice = getSlice(name);
+    if (slice?.version !== 2 || slice.slice !== name || !Array.isArray(slice.days)) continue;
     const at = Date.parse(slice.at);
-    if (at > latest && at <= now && slice.days.at(-1).date === C.hkDate(at)) latest = at;
+    if (!Number.isFinite(at) || at > now || C.sliceFor(at) !== name) continue;
+    const row = slice.days.at(-1);
+    if (row?.date !== C.hkDate(at)) continue;
+    const bytes = decodeDay(row, name, index.ids.length);
+    if (!bytes?.some(Boolean)) continue;
+    latest = Math.max(latest, at);
+    const hour = Math.floor(at / HOUR);
+    if (hour < first) continue;
+    all.add(hour);
+    for (let i = 0; i < index.ids.length; i++) {
+      if (statusAt(bytes, i)) (index.ids[i].startsWith("meter:") ? meterZones : carParks).add(hour);
+      if (carParks.has(hour) && meterZones.has(hour)) break;
+    }
   }
-  return latest;
+  return { latest, hoursLast24: all.size, carParks: carParks.size, meterZones: meterZones.size };
 }
 
-export function collectionReport(now, day, samples, added, latest, event, run) {
+export function collectionReport(now, day, samples, added, latest, event, run, previous) {
   if (day === "calendar") throw new Error("Missing holiday calendar for " + C.hkDate(now));
   if (!samples.size) throw new Error("No fresh same-hour readings from either parking feed.");
   const stale = !latest || now - latest > 72 * 3600e3;
   if (stale && day !== "holiday") throw new Error("No dated observations in 72 hours. Check the collector and feeds.");
   const meters = [...samples.keys()].filter(id => id.startsWith("meter:")).length;
+  // Older status files have only trigger and checkedAt. A release push or
+  // manual check cannot confirm a scheduled run.
+  const scheduled = event === "schedule" ? now : Date.parse(
+    previous?.trigger === "schedule" ? previous.checkedAt : previous?.lastScheduledAt);
   return {
     checkedAt: dateOf(now), hkDate: C.hkDate(now), day,
     trigger: ["push", "workflow_dispatch", "schedule"].includes(event) ? event : "local",
     run: /^\d+$/.test(run) ? Number(run) : null,
+    lastScheduledAt: Number.isFinite(scheduled) && scheduled <= now ? dateOf(scheduled) : null,
     carParks: samples.size - meters, meterZones: meters, added,
     latestObservation: latest ? dateOf(latest) : null, stale,
   };
@@ -153,42 +265,50 @@ export function collectionReport(now, day, samples, added, latest, event, run) {
 export function publishReport(report, previous) {
   return report.added > 0 || report.trigger !== "schedule" || previous?.trigger !== "schedule" ||
     !!report.carParks !== !!previous.carParks || !!report.meterZones !== !!previous.meterZones ||
+    report.feeds?.carParks?.reason !== previous.feeds?.carParks?.reason ||
+    report.feeds?.meterZones?.reason !== previous.feeds?.meterZones?.reason ||
     previous.checkedAt?.slice(0, 13) !== report.checkedAt.slice(0, 13);
 }
 
-async function collect(dry) {
-  const cal = readFile("data/holidays.json");
-  const holidays = new Set(cal?.dates);
-  const meters = readFile("data/meter_zones.json")?.index;
-  const [vacancy, occupancy] = await Promise.all([
-    get("https://api.data.gov.hk/v1/carpark-info-vacancy?data=vacancy").catch(e => console.error("vacancy feed failed:", e.message)),
-    get("https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv", true)
-      .catch(e => console.error("meter occupancy failed:", e.message)),
-  ]);
-  const now = Date.now(), name = C.sliceFor(now);
-  const idxPath = DIR + "/index.json", path = DIR + "/" + name + ".json";
-  const index = readFile(idxPath);
+export async function collect(dry, { read = readFile, write = writeFileSync, env = process.env, log = console, ...network } = {}) {
+  const cal = read("data/holidays.json");
+  const holidays = new Set(Array.isArray(cal?.dates) ? cal.dates : []);
+  const idxPath = DIR + "/index.json", status = DIR + "/status.json";
+  const index = read(idxPath);
   if (!index) throw new Error("Missing pattern index. Restore it before collecting.");
-  const sample = sampleFeeds(now, vacancy, occupancy, meters);
+  const previous = read(status);
+  const { now, samples, feeds } = await fetchSamples(read("data/meter_zones.json")?.index, network);
+  if (!samples.size) {
+    log.error(JSON.stringify({ checkedAt: dateOf(now), feeds }));
+    throw new Error("No fresh same-hour readings from either parking feed.");
+  }
+  const name = C.sliceFor(now), path = DIR + "/" + name + ".json";
   const day = dayStatus(C.hkDate(now), holidays);
-  const prev = readFile(path);
+  const prev = read(path);
   if (day === "holiday") checkArchive(index, prev, name, now);
-  const update = foldHistory(index, prev, sample, now, holidays);
-  const report = collectionReport(now, day, sample, update?.added ?? 0, update ? now : latestObservation(now),
-    process.env.GITHUB_EVENT_NAME, process.env.GITHUB_RUN_NUMBER);
-  console.log(JSON.stringify(report));
-  if (!report.carParks) console.warn("::warning::No fresh car park readings. Check the vacancy feed.");
-  if (!report.meterZones) console.warn("::warning::No fresh meter zones. Check the meter feed and zone index.");
-  if (report.stale) console.warn("::warning::History is over 72 hours old or missing. Public holiday, no regular observations expected today.");
-  if (dry) return;
+  const update = foldHistory(index, prev, samples, now, holidays);
+  // Include this run in the summary before writing anything, even in --dry.
+  const summary = archiveSummary(now, update?.index ?? index, key =>
+    key === name ? update?.slice ?? prev : read(DIR + "/" + key + ".json"));
+  const report = collectionReport(now, day, samples, update?.added ?? 0, summary.latest,
+    env.GITHUB_EVENT_NAME, env.GITHUB_RUN_NUMBER, previous);
+  report.hoursLast24 = summary.hoursLast24;
+  report.feeds = feeds;
+  for (const [key, feed] of Object.entries(feeds)) {
+    feed.hoursLast24 = summary[key];
+    if (!feed.eligible) log.warn(`::warning::No fresh readings for ${key} (${feed.reason}).`);
+  }
+  log.log(JSON.stringify(report));
+  if (report.stale) log.warn("::warning::History is over 72 hours old or missing. Public holiday, no regular observations expected today.");
+  if (dry) return report;
   if (update) {
-    if (update.index !== index) writeFileSync(idxPath, JSON.stringify(update.index) + "\n");
-    writeFileSync(path, JSON.stringify(update.slice) + "\n");
+    if (update.index !== index) write(idxPath, JSON.stringify(update.index) + "\n");
+    write(path, JSON.stringify(update.slice) + "\n");
   }
-  const status = DIR + "/status.json";
-  if (process.env.GITHUB_ACTIONS === "true" && publishReport(report, readFile(status))) {
-    writeFileSync(status, JSON.stringify(report) + "\n");
+  if (env.GITHUB_ACTIONS === "true" && publishReport(report, previous)) {
+    write(status, JSON.stringify(report) + "\n");
   }
+  return report;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

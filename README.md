@@ -11,9 +11,13 @@ Installs on iPhone and Android from the browser, never expires, needs no
 account and costs nothing to run: it is static files on GitHub Pages reading
 public feeds directly.
 
-It is the web version of the native iOS app in `../LookingForCarPark`. The
-logic (`core.js`) is a line-for-line port of that app's tested Swift core, and
-its data snapshots (`data/`) are the same files.
+## V3.1 on your phone
+
+Tap **V3.1** beside **Find Parking** or open [More](https://agsm26.github.io/hk-parking/?tab=more).
+**App health** shows the build, feed updates on this device, the latest
+published collector report and directory dates. Times are in Hong Kong time.
+**Refresh** checks the data without starting a job. When planning a stay, each
+location shows how many comparable days are available for the arrival hour.
 
 ```
 index.html      shell + styles          app.js   screen logic (fetch, store, draw)
@@ -33,7 +37,7 @@ make-icons.py   redraws the icons (pure Python, no dependencies)
 | Lands Department basemap (CSDI portal) | `mapapi.geodata.gov.hk/gs/api/v1.0.0/xyz/basemap/...` and `label/hk/{tc,en}` tiles | the map (free government service; OpenStreetMap tiles as automatic fallback) |
 | Address Lookup Service (OGCIO) | `www.als.gov.hk/lookup?q=…` | online address search by building, estate or street name, in Chinese or English |
 | OpenStreetMap (ODbL) | bundled `data/osm_carparks.json`, `osm_entrances.json`; optional Nominatim search | other car park locations, vehicle entrances and a fallback for online place search |
-| Transport Department meters, pre-built | bundled `data/meter_zones.json` (1.7 MB, from the 4.8 MB CSV) | first open is fast; the CSV itself is re-read once a week |
+| Transport Department directories | bundled `data/meter_zones.json` and `data/carparks.json` | meter locations on first launch and a bilingual car park directory during outages |
 | Operator and government sources | bundled `data/curated_carparks.json` | tariffs, hours, phone numbers and entrance guidance with source and check date |
 | 1823 holiday calendar | `www.1823.gov.hk/common/ical/en.json`, bundled as `data/holidays.json` | public holidays, for opening hours and rates that differ on them (`refresh_data.py --holidays`) |
 | District boundaries (OpenStreetMap) | via `enrich_osm.py`: a district for every OpenStreetMap car park, and `data/district_fixes.json` | the district filter; corrects the few feed car parks filed under the wrong district |
@@ -43,6 +47,11 @@ reads them directly. Feed failures are kept in a ten-entry log under More ▸ Di
 Car park and meter updates have separate timestamps and retain separate last
 successful readings in IndexedDB. The list and map identify which feed failed.
 A reading older than an hour is "no live data", including in detail and chat.
+Meter readings use the source file's Last-Modified time. A failed download,
+missing timestamp or older file preserves the existing readings and their age.
+The December 29, 2026 government directory update covers 586 car parks and
+17,634 private-car bays in 1,124 meter zones. The separate OpenStreetMap
+directory dates from September. Operator facts retain individual check dates.
 
 Typing a destination searches bundled bilingual landmarks, districts and known
 car parks. Selecting **Search HK addresses online** submits the query to the
@@ -53,12 +62,15 @@ short-lived online results in memory and excludes queries from its diagnostic lo
 Refresh everything with one command, every few months:
 
 ```bash
-python3 refresh_data.py       # meters + OpenStreetMap tags, then a staleness report
+python3 refresh_data.py --parking # only the two Transport Department directories
+python3 refresh_data.py       # calendar, parking directories, OpenStreetMap and report
 python3 refresh_data.py --check   # report only
 ```
 
-`refresh_data.py` rebuilds `data/meter_zones.json` from the Transport Department
-CSV and re-reads height, capacity, hours and operator tags from OpenStreetMap
+`refresh_parking.mjs` checks for duplicate IDs, missing translations and
+unexpected drops in coverage before replacing the directories. Run the Node
+tests before publishing to check the two files belong to the same refresh.
+The full `refresh_data.py` also reads height, capacity, hours and operator tags from OpenStreetMap
 (`enrich_osm.py`), then lists the operator facts older than 180 days so you know
 which pages to re-read by hand. It never edits `curated_carparks.json`. Each
 record comes from the cited source and carries a check date.
@@ -121,12 +133,14 @@ Station exits, pedestrian access and transfer discounts require confirmation.
 
 ## Historical availability
 
-`.github/workflows/patterns.yml` runs `collect_patterns.mjs` twice an hour. It
+`.github/workflows/patterns.yml` requests checks at minutes 13 and 43 of
+every hour. GitHub can delay or skip runs. `collect_patterns.mjs`
 keeps the first fresh report for each private-car parking location per Hong
 Kong date and hour. The second run fills gaps from the first. Confirmed public
 holidays and dates outside the bundled holiday calendar are excluded. Meter
 history needs a recent CSV timestamp and complete sensor coverage for the
-street section.
+street section. Each feed has up to three attempts with 5 and 10 second
+waits. A retry rechecks both timestamps against the same hour boundary.
 
 ```
 data/patterns/index.json       Ordered IDs and available day-type/hour files
@@ -146,14 +160,18 @@ The `patterns` workflow runs from `main`. It fails if the calendar is missing
 or neither feed supplies fresh same-hour readings. Missing dated observations
 or history older than 72 hours fail the check on ordinary days. On a confirmed
 holiday this produces a warning and leaves regular history unchanged.
-The status file records new samples and the first scheduled check per hour.
-Only a recent `"trigger":"schedule"` confirms a scheduled run. See
-`latestObservation` for the age of the actual history. GitHub can disable scheduled
+The status file records new samples and the first scheduled check each hour.
+`lastScheduledAt` preserves the most recent published automatic check through
+release and manual checks. `latestObservation` measures actual history.
+`hoursLast24` counts distinct hours with observations in the check's hour
+and the previous 23. Each feed records its own coverage, retry count, source
+time and reason for missing data. If both feeds fail, inspect that run's
+log. The last good published report stays in place. GitHub can disable scheduled
 workflows after 60 days of inactivity. Use **Actions → patterns → Enable
 workflow** if this happens.
 
-Collection also runs on pushes to `main` that update the collector or its
-workflow. Observations are saved even while GitHub Pages is disabled.
+Collection also runs on pushes to `main` that update the collector, workflow,
+parking logic, holiday calendar or meter index. Observations are saved even while GitHub Pages is disabled.
 When Pages is enabled on `agsm26/hk-parking`, each successful collector push
 requests a branch-based Pages build. A manual run on `main` also requests a build, including when the
 collector already sampled that hour. Check both the workflow run and the

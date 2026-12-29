@@ -58,6 +58,33 @@ a{color:var(--accent)}
 #launch-retry{animation:show-retry 4s step-end}
 @keyframes show-retry{from{visibility:hidden}to{visibility:visible}}
 .panel h1{font-size:30px;margin:14px 0 10px;letter-spacing:-.3px;padding-top:env(safe-area-inset-top)}
+.page-heading,.health-title,.health-row,#app-health h3{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.page-heading{padding-top:env(safe-area-inset-top)}
+.page-heading h1{padding-top:0}
+.version-link{min-height:var(--tap);flex:none}
+.version-link span,.build{display:inline-block;padding:5px 11px;border-radius:16px;background:var(--accent-soft);font-size:14px;font-weight:650}
+.build{font-variant-numeric:tabular-nums}
+#app-health{margin-top:0;font-size:14px;font-variant-numeric:tabular-nums}
+.health-title{margin:-8px 0 0}
+.health-title h2{display:flex;align-items:center;gap:7px;font-size:18px;margin:0}
+.health-title svg,.health-title button{color:var(--accent)}
+.health-title button{min-height:var(--tap);font-weight:600;padding:0 3px}
+.health-title button:disabled{color:var(--ink-soft)}
+.health-row{padding:4px 0;align-items:baseline;overflow-wrap:anywhere}
+.health-row span,#app-health p,#app-health small{color:var(--ink-soft)}
+.health-row strong{text-align:right;font-weight:600}
+.health-row .good{color:var(--ok)}
+.health-row .uncertain:before,.health-row .good:before{display:inline-block;content:"";width:7px;height:7px;border-radius:50%;background:var(--warn);margin:0 6px 2px 0}
+.health-row .good:before{background:currentColor}
+.health-history{background:var(--bg);border-radius:11px;padding:12px;margin:10px -2px}
+#app-health h3{margin:0 0 5px;flex-wrap:wrap}
+#app-health small{font-size:12px;font-weight:500}
+#app-health p{font-size:13px;margin:4px 0 6px}
+.coverage{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;margin:4px 0}
+.coverage i,.coverage b{height:10px;border-radius:2px;background:var(--accent)}
+.coverage b{background:var(--ink-soft);opacity:.2}
+.health-alert{padding:8px 10px;border-radius:8px;margin-top:10px;font-size:13px;background:var(--warn-soft);border-left:3px solid var(--warn)}
+.directories{border-top:1px solid var(--line);margin-top:11px;padding-top:6px;font-size:13px}
 #panel-map{padding:0;max-width:none}
 
 /* ---- nav ---- */

@@ -44,7 +44,7 @@ BASE_FILE = HERE / ".publish-base"
 NEEDED = ["index.html", "app.js", "core.js", "trip.js", "offers.js", "stations.js", "forecast.js", "sw.js", "manifest.json"]
 STAMPED = ("sw.js", "app.js")                                             # bump.py writes a version into these
 STAMP_LINE = re.compile(rb'const (?:APP_)?VERSION = "[^"]*";')
-NOT_SERVED = re.compile(r"(README|DEPLOY|LICENSE)\.md$|[^/]+\.py$|collect_patterns\.mjs$|tests/|\.github/")
+NOT_SERVED = re.compile(r"(README|DEPLOY|LICENSE)\.md$|[^/]+\.py$|(collect_patterns|refresh_parking)\.mjs$|tests/|\.github/")
 DRIVE_COPY = re.compile(r" \(\d+\)(\.[^/]*)?$")       # "core (1).js": how Google Drive names a clashing copy
 MAX_DELETES = 3
 SSH_KEYS = ["id_ed25519", "id_ecdsa", "id_rsa"]

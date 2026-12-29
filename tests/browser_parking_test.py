@@ -4,6 +4,7 @@ All requests are fulfilled locally. The app's real timers, IndexedDB, Leaflet,
 ranking and rendering run in a fresh browser context for each case.
 """
 import json
+from email.utils import formatdate
 from pathlib import Path
 import shutil
 import unittest
@@ -45,6 +46,7 @@ class ParkingBrowserCase(unittest.TestCase):
         self.bundled = {}
         self.meter_info = METER_INFO
         self.meter = "O"
+        self.meter_headers = {"Last-Modified": "Mon, 31 Aug 2026 08:37:16 GMT"}
         self.outage = None
         self.errors = []
         context = self.browser.new_context(
@@ -85,12 +87,13 @@ class ParkingBrowserCase(unittest.TestCase):
                 return route.fulfill(body=self.meter_info)
             if self.outage in ("meters", "both"):
                 return route.fulfill(status=503)
-            return route.fulfill(body="ParkingSpaceId,ParkingMeterStatus,OccupancyStatus\n"
+            return route.fulfill(headers=self.meter_headers, body="ParkingSpaceId,ParkingMeterStatus,OccupancyStatus\n"
                                       f"10006A,N,{self.meter}\n")
         self.errors.append("Unexpected request: " + url.hostname)
         route.abort()
 
     def open_find(self):
+        self.meter_headers["Last-Modified"] = formatdate(self.page.evaluate("Date.now()") / 1000, usegmt=True)
         self.page.goto(FIND)
         expect(self.car_status).to_contain_text("Car parks · Updated")
         expect(self.meter_status).to_contain_text("Meters · Updated")
@@ -186,6 +189,7 @@ class ParkingTest(ParkingBrowserCase):
         sheet.evaluate("el => el.scrollTop = 150")
 
         self.meter = "V"
+        self.meter_headers["Last-Modified"] = "Mon, 31 Aug 2026 09:38:16 GMT"
         self.page.clock.fast_forward(61 * 60_000)
         options = sheet.locator("[data-detail-alternatives]")
         alternative = sheet.locator('.card[data-cp^="meter:"]')

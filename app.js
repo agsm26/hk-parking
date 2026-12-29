@@ -18,7 +18,8 @@ const FEEDS = {
   meterOcc: "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv",
 };
 const REFRESH = { info: 6 * 3600e3, meters: 24 * 3600e3, metersSnapshot: 7 * 86400e3, vacancy: 60e3, meterVac: 120e3 };
-const APP_VERSION = "2026-12-25a";                       // stamped by bump.py together with sw.js
+const APP_VERSION = "2026-12-29a";                       // stamped by bump.py together with sw.js
+const RELEASE = "V3.1";
 const REPO_URL = "https://github.com/agsm26/hk-parking";  // issue reports go here
 const FETCH_TIMEOUT = 8000;
 // Map tiles: the Lands Department basemap through the CSDI portal (free, no
@@ -91,7 +92,7 @@ const S = {
   feed: [],                // normalised one-stop car parks
   meters: { zones: [], index: {} },
   carparks: [],            // merged list
-  vac: {}, infoAt: null, metersAt: null,
+  vac: {}, infoAt: null, metersAt: null, directoryFallback: false,
   vacancyFeeds: {
     carparks: { readings: {}, at: null, state: "idle" },
     meters: { readings: {}, at: null, state: "idle" },
@@ -531,25 +532,48 @@ function adoptMergedIds(list) {
 async function loadInfo(force) {
   const cached = await IDB.get("info");
   if (cached && !S.feed.length) { S.feed = cached.carparks; S.infoAt = cached.format === C.FEED_FORMAT ? cached.at : 0; }   // older format: show it, fetch afresh
-  if (!force && S.infoAt && Date.now() - S.infoAt < REFRESH.info && S.feed.length) return;
+  if (!force && !S.directoryFallback && S.infoAt && Date.now() - S.infoAt < REFRESH.info && S.feed.length) return;
   try {
     const [en, tc] = await Promise.all([fetchJSON(FEEDS.info("en")), fetchJSON(FEEDS.info("tc"))]);
     const parks = C.normalizeInfo(en.results || [], tc.results || []);
     if (!parks.length) throw new Error(L_("feed returned no car parks", "資料庫冇停車場"));
-    S.feed = parks; S.infoAt = Date.now(); S.lastError = null;
+    S.feed = parks; S.infoAt = Date.now(); S.lastError = null; S.directoryFallback = false;
     await IDB.set("info", { carparks: parks, at: S.infoAt, format: C.FEED_FORMAT });
-  } catch (e) { S.lastError = e.message; }
+  } catch (e) {
+    S.lastError = e.message;
+    // Keep a newer successful phone download. The bundled list contains
+    // locations and published fees only, never availability.
+    if (!S.checkedCarBundle) {
+      const dir = await fetchJSON("data/carparks.json", { quiet: true, retries: 0 }).catch(() => null);
+      S.checkedCarBundle = !!dir?.carparks?.length;
+      if (dir?.format === C.FEED_FORMAT && Number.isFinite(dir.at) && dir.at > (S.infoAt || 0) &&
+          Array.isArray(dir.carparks) && dir.carparks.length && dir.carparks.every(p => p?.id && C.inHK(p))) {
+        S.feed = dir.carparks;
+        S.infoAt = dir.at;
+        S.directoryFallback = true;
+      }
+    }
+  }
 }
 
 async function loadMeters(force) {
   const cached = await IDB.get("meters");
   if (cached && !S.meters.zones.length) { S.meters = { zones: cached.zones, index: cached.index }; S.metersAt = cached.at; S.metersFromSnapshot = !!cached.snapshot; }
-  if (!S.meters.zones.length) {
+  if (!S.meters.zones.length || (!S.checkedMeterBundle && (S.metersFromSnapshot || Date.now() - S.metersAt >= REFRESH.meters))) {
     // Bundled snapshot (1.7 MB, cached by the service worker) instead of the
     // 4.8 MB government CSV on first open. The CSV is fetched once a week.
-    try { const snap = await fetchJSON("data/meter_zones.json"); if (snap.zones?.length) { S.meters = { zones: snap.zones, index: snap.index }; S.metersAt = snap.at; S.metersFromSnapshot = true; await IDB.set("meters", { ...S.meters, at: snap.at, snapshot: true }); } } catch {}
+    try {
+      const snap = await fetchJSON("data/meter_zones.json");
+      if (snap.zones?.length && snap.index && Number.isFinite(snap.at) && snap.at > (S.metersAt || 0)) {
+        S.meters = { zones: snap.zones, index: snap.index };
+        S.metersAt = snap.at; S.metersFromSnapshot = true;
+        await IDB.set("meters", { ...S.meters, at: snap.at, snapshot: true });
+      }
+      S.checkedMeterBundle = true;
+    } catch {}
   }
   const age = S.metersAt ? Date.now() - S.metersAt : Infinity;
+  if (!S.online) return;
   if (!force && S.meters.zones.length && age < (S.metersFromSnapshot ? REFRESH.metersSnapshot : REFRESH.meters)) return;
   try {
     const text = await fetchText(FEEDS.meterInfo, { timeout: 60e3, retries: 0 });
@@ -676,6 +700,9 @@ async function restoreVacancy() {
   for (const [key, feed] of Object.entries(S.vacancyFeeds)) {
     if (Number.isFinite(cached?.receivedAt?.[key])) feed.at = cached.receivedAt[key];
   }
+  if (Number.isFinite(cached?.meterSourceAt) && cached.meterSourceAt <= Date.now()) {
+    S.vacancyFeeds.meters.sourceAt = cached.meterSourceAt;
+  }
 }
 
 async function refreshVacancyFeed(feed, url, interval, force, read) {
@@ -708,13 +735,24 @@ async function loadVacancy(force) {
       return C.normalizeVacancy(data.results);
     }),
     Object.keys(S.meters.index).length && refreshVacancyFeed(meters, FEEDS.meterOcc, REFRESH.meterVac, force, async () => {
-      const csv = await fetchText(FEEDS.meterOcc, { quiet: true });
-      return C.meterReadings(csv, S.meters.index, Date.now());
+      const { csv, modified } = await fetchBody(FEEDS.meterOcc, async response => ({
+        csv: await response.text(), modified: Date.parse(response.headers.get("last-modified")),
+      }), { quiet: true });
+      // A successful download can still be an old file. Don't refresh old
+      // counts just because this phone downloaded the same file again.
+      const now = Date.now();
+      if (!Number.isFinite(modified)) throw new Error("Meter file timestamp missing");
+      if (modified > now + 60000) throw new Error("Meter file timestamp is in the future");
+      if (meters.sourceAt != null && modified < meters.sourceAt) throw new Error("Older meter file");
+      const readings = C.meterReadings(csv, S.meters.index, Math.min(modified, now));
+      if (!Object.values(readings).some(r => r.privateCar?.hasSpace != null)) throw new Error("No active meter readings");
+      meters.sourceAt = modified;
+      return readings;
     }),
   ]);
   S.vac = { ...carparks.readings, ...meters.readings };
   if (changes.some(Boolean)) {
-    await IDB.set("vac", { vac: S.vac, receivedAt: { carparks: carparks.at, meters: meters.at } });
+    await IDB.set("vac", { vac: S.vac, receivedAt: { carparks: carparks.at, meters: meters.at }, meterSourceAt: meters.sourceAt });
   }
 }
 
@@ -773,6 +811,11 @@ function emptyReason() {
   return "noMatches";
 }
 function feedStatusText(feed) {
+  if (feed === S.vacancyFeeds.meters && feed.state === "updated" && S.online &&
+      feed.sourceAt != null && S.now - feed.sourceAt > C.FRESH.live) {
+    const minutes = Math.floor((S.now - feed.sourceAt) / 60000);
+    return L_(`Source ${minutes} min old`, `來源於 ${minutes} 分鐘前更新`);
+  }
   if (feed.at == null) {
     return feed.state === "failed" ? L_("Update failed", "更新失敗")
       : feed.state === "cached" ? L_("Cached data", "快取資料") : L_("No data yet", "未有資料");
@@ -966,38 +1009,57 @@ function tripOffersHTML(cp, trip, expanded = false) {
 // Load just the planned arrival hour. Keep this separate from the legacy
 // chart cache, which stores undated rolling averages rather than observations.
 const arrivalHistory = new Map();
-function loadArrivalHistory(trip) {
+async function loadArrivalHistory(trip) {
   const now = Date.now();
-  if (trip.arrival <= now || trip.arrival - now > HISTORY.horizon * 86400e3 ||
+  if (trip.arrival < now || trip.arrival - now > HISTORY.horizon * 86400e3 ||
       dayStatus(C.hkDate(trip.arrival), S.holidays) !== "normal") return;
   const key = C.sliceFor(trip.arrival), previous = arrivalHistory.get(key);
-  if (previous?.pending || (previous && now - previous.at < 5 * 60e3)) return;
+  if (previous?.pending || (previous && now - previous.at < (previous.failed ? 1 : 5) * 60e3)) return;
   arrivalHistory.set(key, { ...previous, pending: true, at: now });
   const opts = { quiet: true, retries: 0 };
-  const index = S.patterns.ids.length ? Promise.resolve({ version: 1, ids: S.patterns.ids })
-    : fetchJSON("data/patterns/index.json", opts);
-  Promise.all([index, fetchJSON(`data/patterns/${key}.json`, opts)]).then(([index, slice]) => {
-    arrivalHistory.set(key, { ids: index?.version === 1 ? index.ids : [], slice, at: Date.now() });
-  }).catch(() => {
-    arrivalHistory.set(key, { ids: [], slice: null, at: Date.now() });
-  }).finally(() => {
+  try {
+    // Reuse the chart index on first open. A missing hour in a valid index
+    // means zero dated observations. An interrupted download cannot tell us that.
+    const index = await (!previous && S.patterns.ids.length
+      ? { version: 1, ids: S.patterns.ids, slices: S.patterns.have && [...S.patterns.have] }
+      : fetchJSON("data/patterns/index.json", opts));
+    const ids = index?.version === 1 && Array.isArray(index.ids) ? index.ids : undefined;
+    const missing = Array.isArray(index?.slices) && !index.slices.includes(key);
+    const slice = ids && !missing ? await fetchJSON(`data/patterns/${key}.json`, opts) : undefined;
+    arrivalHistory.set(key, { ids, slice, missing, at: Date.now() });
+  } catch {
+    arrivalHistory.set(key, { failed: true, at: Date.now() });
+  } finally {
     const active = currentTrip();
     if (active && C.sliceFor(active.arrival) === key) render();
-  });
+  }
 }
 
 function arrivalPresentation(cp, trip) {
   const now = Date.now(), history = arrivalHistory.get(C.sliceFor(trip.arrival));
-  const reading = arrivalEstimate(cp.id, { ids: history?.ids, slice: history?.slice,
+  if (trip.arrival < now) return { state: "past", message: L_("The planned arrival time has passed.", "已過預計到達時間。") };
+  const reading = arrivalEstimate(cp.id, { ids: history?.ids, slice: history?.slice, missing: history?.missing,
     arrival: trip.arrival, now, holidays: S.holidays, vehicleType: vehicle()?.type || "privateCar", altIds: cp.altIds });
-  const message = trip.arrival < now ? L_("The planned arrival time has passed.", "已過預計到達時間。")
-    : history?.pending && !history.slice && reading.kind === "insufficient" ? L_("Checking arrival history…", "查緊過往到達時段紀錄…")
-      : arrivalText(reading, S.lang);
-  return { message, available: !!reading.confidence };
+  if (reading.kind === "insufficient") {
+    if (history?.pending && !history.slice) return { state: "loading", message: L_("Checking arrival history…", "查緊過往到達時段紀錄…") };
+    if (history?.failed) return { state: "error", message: L_("Could not load arrival history. Check your connection.", "未能載入到達時段嘅紀錄。請檢查網絡連線。") };
+  }
+  // The first V3 module did not retain partial counts. Never turn its
+  // generic unavailable result into a misleading zero.
+  return { state: reading.confidence ? "ready" : reading.reason || reading.kind,
+    message: arrivalText(reading, S.lang), progress: Forecast.arrivalProgress?.(reading, S.lang) };
 }
 
-function arrivalEstimateHTML({ message }) {
-  return `<p class="note arrival-estimate" data-arrival-estimate><b>${esc(L_("Historical estimate", "過往紀錄估算"))}</b> · ${esc(message)}</p>`;
+function arrivalRequirementsHTML(trip) {
+  const slot = `${DAY_TABS()[C.dayType(trip.arrival)]} ${hourSpan(C.hourOf(trip.arrival))}`;
+  return `<p class="note" data-arrival-requirements><b>${esc(slot)} ${L_("HKT", "香港時間")}</b> · ${esc(L_(
+    `Each location needs ${HISTORY.minimum} matching days in the past ${HISTORY.days} days, excluding today and public holidays. At least one must be within the last ${HISTORY.recent} days.`,
+    `每個地點要有過去 ${HISTORY.days} 日內最少 ${HISTORY.minimum} 日同類時段嘅紀錄，唔計今日同公眾假期。當中最少一日要喺最近 ${HISTORY.recent} 日內。`))}</p>`;
+}
+
+function arrivalEstimateHTML({ state, message, progress }) {
+  const label = state === "ready" ? L_("Historical estimate", "過往紀錄估算") : L_("Arrival history", "到達時段紀錄");
+  return `<p class="note arrival-estimate" data-arrival-estimate data-arrival-state="${esc(state)}"><b>${esc(label)}</b> · ${progress ? `<strong data-arrival-progress>${esc(progress)}</strong> · ` : ""}${esc(message)}</p>`;
 }
 
 function tripComparisonHTML(trip) {
@@ -1015,7 +1077,7 @@ function tripComparisonHTML(trip) {
   if (options.length) loadArrivalHistory(trip);
   const shown = options.slice(0, S.tripLimit).map(item => ({ ...item, history: arrivalPresentation(item.row.cp, trip) }));
   const unavailable = shown[0]?.history;
-  const sharedHistory = unavailable && shown.every(({ history }) => !history.available && history.message === unavailable.message);
+  const sharedHistory = unavailable && shown.every(({ history }) => !history.progress && history.state !== "ready" && history.message === unavailable.message);
   const body = !o ? `<p class="note">${esc(L_("Choose a destination or allow location to compare nearby prices.", "請選擇目的地或允許定位，比較附近收費。"))}</p>`
     : !options.length ? `<p class="note">${esc(L_("No car parks match the filters and planned arrival.", "冇停車場符合篩選條件同預計到達時間。"))}</p>`
       : shown.map(({ row, quote, history }) => `<article class="trip-option" data-trip-park="${esc(row.id)}">
@@ -1028,7 +1090,8 @@ function tripComparisonHTML(trip) {
       </article>`).join("");
   return `<section class="section trip-comparison" id="trip-comparison" tabindex="-1" aria-labelledby="trip-comparison-title">
     <h2 id="trip-comparison-title">${esc(L_("Compare stay costs", "比較泊車收費"))}</h2>
-    <p class="note">${esc(L_("Standard estimates for the whole stay. Historical estimates use earlier comparable days. Live filters use current readings.", "全段泊車時間嘅標準收費估算。空位估算根據過往同類日子。即時篩選使用目前數據。"))}</p>
+    <p class="note">${esc(L_("Standard estimates for the whole stay. Live filters use current readings.", "全段泊車時間嘅標準收費估算。即時篩選使用目前數據。"))}</p>
+    ${shown.some(({ history }) => history.progress) ? arrivalRequirementsHTML(trip) : ""}
     ${station ? `<p class="note">${esc(L_("Car parks within 1 km of the station.", "車站 1 公里內嘅停車場。"))}</p>` : ""}
     ${sharedHistory ? arrivalEstimateHTML(unavailable) : ""}
     ${body}
@@ -1041,9 +1104,10 @@ function detailTripHTML(cp) {
   if (!trip || !stayCosts()) return "";
   const quote = Trip.stayQuote(cp, trip, S.holidays);
   loadArrivalHistory(trip);
+  const history = arrivalPresentation(cp, trip);
   return `<div class="detail-trip"><p><b>${esc(L_("Planned stay", "已計劃泊車"))}</b> · ${esc(quotePrice(quote))}</p>
     <p class="note">${esc(`${hkt(trip.arrival)} → ${hkt(trip.departure)} · ${L_("standard estimate, Hong Kong time", "標準收費估算，香港時間")}`)}</p>
-    ${quoteNotes(quote)}${arrivalEstimateHTML(arrivalPresentation(cp, trip))}${tripOffersHTML(cp, trip, !!$("sheet").querySelector("[data-detail-trip] [data-trip-offers][open]"))}</div>`;
+    ${quoteNotes(quote)}${history.progress ? arrivalRequirementsHTML(trip) : ""}${arrivalEstimateHTML(history)}${tripOffersHTML(cp, trip, !!$("sheet").querySelector("[data-detail-trip] [data-trip-offers][open]"))}</div>`;
 }
 
 const tripControls = (node) => [...(node?.querySelectorAll("button, summary, a") || [])];
@@ -1084,14 +1148,15 @@ function renderFind() {
     body += rest.slice(0, S.limit || 20).map(r => cardHTML(r)).join("");
     if (rest.length > (S.limit || 20)) body += `<button class="more" id="more">${esc(L_(`Show ${Math.min(20, rest.length - (S.limit || 20))} more`, `睇多 ${Math.min(20, rest.length - (S.limit || 20))} 個`))}</button>`;
   }
-  el.innerHTML = `<h1 id="h-find">${esc(L_("Find Parking", "搵車位"))}</h1>
+  el.innerHTML = `<div class="page-heading"><h1 id="h-find">${esc(L_("Find Parking", "搵車位"))}</h1>
+    <button data-tab="more" class="version-link" aria-label="${esc(L_("App health and version", "應用程式狀態及版本"))} ${RELEASE}"><span>${RELEASE} ›</span></button></div>
     <button class="searchbox" id="open-search"><span aria-hidden="true">🔍</span>${S.origin.type === "place" ? `<span class="val">${esc(originLabel())}</span><span class="loc" id="use-loc" role="button" aria-label="${esc(L_("Use current location", "用而家位置"))}">➤</span>` : `<span class="ph">${esc(L_("Where are you going?", "你去邊度？"))}</span>`}</button>
     ${stationPanelHTML()}
     ${tripControlHTML(trip)}
     ${filtersHTML(true)}
     <button class="primary" id="find-now">Ⓟ ${esc(L_("Find Parking Now", "即刻搵位"))}</button>
     <div class="status">${vacancyStatusHTML()}<span><button data-sort-menu>⇅ ${esc(T_(C.SORT_LABEL[S.sort]))}</button> · <button data-tab="map">🗺 ${esc(L_("Map", "地圖"))}</button></span></div>
-    ${offlineBar}${tripComparisonHTML(trip)}${body}
+    ${offlineBar}${S.directoryFallback ? `<p class="note">${esc(L_("Using the saved car park directory. Check posted rates.", "使用已儲存嘅停車場名錄，收費請以現場為準。"))}</p>` : ""}${tripComparisonHTML(trip)}${body}
     <footer class="attr">${esc(L_("Live data: Transport Department via DATA.GOV.HK · Map © Lands Department (CSDI) · Other car parks © OpenStreetMap contributors · Distances are straight-line, not driving distance · Estimates only, verify on site.", "即時資料：運輸署（資料一線通）· 地圖 © 地政總署（空間數據共享平台）· 其他停車場 © OpenStreetMap 貢獻者 · 距離為直線而非行車距離 · 只供參考，以現場為準。"))}</footer>`;
   if (action || backupCard) {
     const selector = action
@@ -1937,9 +2002,107 @@ function openVehicleEditor(v) {
 }
 
 // -------------------------------------------------------------- more -----
+// Check the published status independently of the device's live feeds. An
+// app refresh must never launch a workflow or count as a scheduled sample.
+const health = { report: null, pending: false, attemptedAt: 0, failed: false };
+function validReport(r) {
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  const date = s => typeof s === "string" && Number.isFinite(Date.parse(s));
+  return date(r?.checkedAt) && Date.parse(r.checkedAt) <= Date.now() + 60000 &&
+    ["schedule", "push", "workflow_dispatch"].includes(r.trigger) &&
+    count(r.carParks) && count(r.meterZones) && (r.run == null || count(r.run)) &&
+    (r.hoursLast24 == null || (count(r.hoursLast24) && r.hoursLast24 <= 24)) &&
+    [r.lastScheduledAt, r.latestObservation].every(t => t == null || (date(t) && Date.parse(t) <= Date.parse(r.checkedAt)));
+}
+async function loadHealth(force = false) {
+  if (!S.online || health.pending || (!force && Date.now() - health.attemptedAt < 60000)) return;
+  health.pending = true;
+  health.attemptedAt = Date.now();
+  try {
+    const r = await fetchJSON("data/patterns/status.json", { quiet: true, retries: 0, timeout: 8000 });
+    if (!validReport(r) || (health.report && Date.parse(r.checkedAt) < Date.parse(health.report.checkedAt))) throw new Error("Invalid collector status");
+    health.report = r;
+    health.failed = false;
+  } catch { health.failed = true; }
+  finally {
+    health.pending = false;
+    if (S.tab === "more" && $("app-health")) $("app-health").innerHTML = healthHTML();
+  }
+}
+function hkStamp(at, withTime = true) {
+  if (!at) return L_("Unknown", "未知");
+  return new Date(at).toLocaleString(L_("en-GB", "zh-HK"), {
+    timeZone: "Asia/Hong_Kong", month: "short", day: "numeric",
+    ...(withTime ? { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } : { year: "numeric" }),
+  });
+}
+function healthRow(label, value, signal = "") {
+  return `<div class="health-row"><span>${esc(label)}</span><strong class="${signal}">${esc(value)}</strong></div>`;
+}
+function feedIssue(name, reason) {
+  const detail = {
+    stale: L_("data too old", "資料過時"), previous_hour: L_("previous hour only", "只有上一小時資料"),
+    future: L_("future timestamp", "時間超前"), missing_timestamp: L_("missing timestamp", "缺少時間"),
+    invalid_timestamp: L_("invalid timestamp", "時間錯誤"), incomplete: L_("incomplete sensors", "感應器資料不全"),
+    no_active_bays: L_("no active bays", "沒有運作中泊位"), timeout: L_("timed out", "逾時"),
+    http_error: L_("server error", "伺服器錯誤"), network_error: L_("connection failed", "連線失敗"),
+  };
+  return name + " · " + (Object.hasOwn(detail, reason) ? detail[reason] : L_("no usable readings", "沒有可用讀數"));
+}
+function collectorHTML() {
+  const r = health.report;
+  const unavailable = !S.online || health.failed;
+  const warnings = [];
+  if (unavailable) warnings.push(!S.online ? L_("Offline. Collector status unavailable.", "離線，未能查詢收集狀態。")
+    : L_("Couldn’t refresh the collector report.", "未能更新收集報告。"));
+  if (!r && !unavailable) return `<p>${esc(L_("Checking collector…", "正在檢查收集狀態…"))}</p>`;
+  let body = "";
+  if (r) {
+    const auto = r.trigger === "schedule" ? r.checkedAt : r.lastScheduledAt;
+    const delayed = !auto || Date.now() - Date.parse(auto) > 2 * 3600e3;
+    const kind = r.trigger === "schedule" ? L_("Automatic", "自動") :
+      r.trigger === "push" ? L_("Release check", "發佈檢查") : L_("Manual check", "手動檢查");
+    const heading = kind + (r.run == null ? "" : " #" + r.run);
+    if (unavailable) warnings.push(L_("Showing the last report.", "顯示上次報告。"));
+    else if (delayed) warnings.push(auto ? L_("No automatic check in the past 2 hours.", "過去兩小時未有自動檢查。")
+      : L_("Automatic checks unconfirmed.", "未能確認自動檢查。"));
+    if (r.day === "holiday") warnings.push(L_("Holiday check. Regular history paused.", "假期檢查，暫停記錄一般日子資料。"));
+    if (r.stale) warnings.push(L_("History is missing or over 3 days old.", "缺少歷史資料或已超過三日。"));
+    if (!r.carParks) warnings.push(feedIssue(L_("Car parks", "停車場"), r.feeds?.carParks?.reason));
+    if (!r.meterZones) warnings.push(feedIssue(L_("Meters", "咪錶"), r.feeds?.meterZones?.reason));
+    body = healthRow(heading, hkStamp(r.checkedAt)) +
+      (r.trigger === "schedule" ? "" : healthRow(L_("Last automatic", "上次自動檢查"), hkStamp(auto))) +
+      healthRow(L_("Last sample", "上次記錄"), hkStamp(r.latestObservation)) +
+      `<p>${esc(L_(`${r.carParks} car parks · ${r.meterZones} meter zones at this check`, `本次檢查涵蓋 ${r.carParks} 個停車場及 ${r.meterZones} 個咪錶區`))}</p>`;
+    if (r.hoursLast24 != null) {
+      body += healthRow(L_("Hours sampled at check", "檢查時已記錄時數"), `${r.hoursLast24} / 24`) +
+        `<div class="coverage" aria-hidden="true">${Array.from({ length: 24 }, (_, i) => i < r.hoursLast24 ? "<i></i>" : "<b></b>").join("")}</div>`;
+    }
+  }
+  return body + (warnings.length ? `<div class="health-alert">${warnings.map(esc).join("<br>")}</div>` : "");
+}
+function healthHTML() {
+  const liveRow = (key, title) => {
+    const feed = S.vacancyFeeds[key];
+    const recent = S.online && feed.state === "updated" && Date.now() - (feed.sourceAt ?? feed.at) <= C.FRESH.live;
+    return healthRow(title, feedStatusText(feed), recent ? "good" : "uncertain");
+  };
+  return `<div class="health-title"><h2><svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>${esc(L_("App health", "應用程式狀態"))}</h2>
+      <button id="health-refresh" ${health.pending || S.busy ? "disabled" : ""}>${esc(health.pending || S.busy ? L_("Checking…", "檢查中…") : L_("Refresh", "更新"))}</button></div>
+    ${liveRow("carparks", L_("Car parks", "停車場"))}${liveRow("meters", L_("Meters", "咪錶"))}
+    <div class="health-history">
+      <h3>${esc(L_("Forecast collector", "預測資料收集"))}<small>${esc(L_("Hong Kong time", "香港時間"))}</small></h3>
+      ${collectorHTML()}
+    </div>
+    <p>${esc(L_("Plan a stay to see progress for each location. An estimate needs at least 4 comparable days.", "規劃泊車時可查看各地點的進度。預測至少需要四個同類日子的記錄。"))}</p>
+    <div class="directories">${healthRow(L_("Car park directory", "停車場名錄"), hkStamp(S.infoAt, false))}
+      ${healthRow(L_("Meter directory", "咪錶名錄"), hkStamp(S.metersAt, false))}</div>`;
+}
 function renderMore() {
   const el = $("panel-more"); const installed = matchMedia("(display-mode: standalone)").matches || navigator.standalone;
-  el.innerHTML = `<h1>${esc(L_("More", "更多"))}</h1>
+  loadHealth();
+  el.innerHTML = `<div class="page-heading"><h1>${esc(L_("More", "更多"))}</h1><span class="build">${RELEASE} · ${esc(APP_VERSION)}</span></div>
+    <section class="section" id="app-health" aria-live="polite">${healthHTML()}</section>
     ${installed ? "" : `<div class="card"><h2 style="margin:0 0 6px;font-size:17px">📲 ${esc(L_("Add to your Home Screen", "加到主畫面"))}</h2><p class="note">${esc(/iPhone|iPad/.test(navigator.userAgent) ? L_("In Safari tap the Share button, then \"Add to Home Screen\". The app then opens full screen and works offline.", "喺 Safari 撳分享按鈕，再揀「加入主畫面」。之後會全屏開啟，離線亦可用。") : L_("In Chrome tap the menu, then \"Install app\" or \"Add to Home screen\".", "喺 Chrome 撳選單，再揀「安裝應用程式」或「加到主畫面」。"))}</p></div>`}
     <div class="section"><h3>💬 ${esc(L_("Ask or report", "查詢或報告"))}</h3><p class="note">${esc(L_("Ask about any car park's fees, height limit, hours or spaces, or report wrong information. Works offline, on the data already here.", "查詢任何停車場嘅收費、限高、開放時間或空位，或者報告錯誤資料。離線都用得，用嘅係 app 內已有嘅資料。"))}</p><button class="primary" data-act="chat">💬 ${esc(L_("Open assistant", "開啟小助手"))}</button></div>
     <div class="section form"><div class="field"><label>${esc(L_("Language", "語言"))}</label><select id="m-lang"><option value="en" ${S.lang === "en" ? "selected" : ""}>English</option><option value="tc" ${S.lang === "tc" ? "selected" : ""}>繁體中文</option></select></div>
@@ -1962,7 +2125,7 @@ function renderMore() {
       ${S.reports.length ? `<button class="secondary" data-act="shareReports">⇪ ${esc(L_("Share reports", "分享報告"))}</button>` : ""}</div>
     <div class="section"><h3>${esc(L_("Licence", "使用條款"))}</h3><p class="note">${esc(L_("Free for personal, non-commercial use. Selling this app, running it as a service or using it to promote a business is not permitted without written permission. Provided as is; always check the signs at the car park.", "只限個人非商業用途。未經書面許可，不得出售本 app、作為服務營運或用於推廣業務。按現狀提供；請以停車場現場標示為準。"))} <a href="https://github.com/agsm26/hk-parking/blob/main/LICENSE.md" target="_blank" rel="noopener">LICENSE.md</a></p></div>
     <div class="section"><button class="secondary" data-act="clearCache">${esc(L_("Clear cached feed data", "清除快取資料"))}</button></div>
-    <p class="note" style="text-align:center">搵車位 · Car Park HK · ${esc(APP_VERSION)} · ${esc(L_("Data snapshots 6 Sep 2026", "資料快照 2026-09-06"))}</p>`;
+    <p class="note" style="text-align:center">搵車位 · Car Park HK · ${esc(L_("OpenStreetMap directory, Sep 2026", "OpenStreetMap 名錄，2026 年 9 月"))}</p>`;
   $("m-lang").onchange = e => { S.lang = e.target.value; save("lang"); document.documentElement.lang = S.lang === "en" ? "en-HK" : "zh-HK"; render(); chatLabels(); if (map) relayer(map); };
   $("m-nav").onchange = e => { S.navApp = e.target.value; save("navApp"); };
   $("m-alerts").onclick = async () => { S.alerts = !S.alerts; if (S.alerts && "Notification" in window && Notification.permission === "default") await Notification.requestPermission().catch(() => {}); save("alerts"); renderMore(); };
@@ -1986,7 +2149,8 @@ function render() {
 document.addEventListener("click", async (e) => {
   const b = (sel) => e.target.closest(sel);
   let x;
-  if ((x = b("[data-tab]"))) { e.preventDefault(); setTab(x.dataset.tab); return; }
+  if ((x = b("[data-tab]"))) { e.preventDefault(); setTab(x.dataset.tab); if (S.tab === "more") window.scrollTo(0, 0); return; }
+  if (b("#health-refresh")) { loadHealth(true); refresh(true); return; }
   if ((x = b("[data-chartday]"))) { chartDay = +x.dataset.chartday; chartHour = null; $("daychart").innerHTML = dayChartHTML(sheetFor); $("daychart").querySelector(`[data-chartday="${chartDay}"]`)?.focus(); showDayChart(sheetFor); return; }
   if ((x = b("[data-chart-hour]"))) { chartHour = +x.dataset.chartHour; $("daychart").innerHTML = dayChartHTML(sheetFor); $("daychart").querySelector(`[data-chart-hour="${chartHour}"]`)?.focus(); return; }
   if ((x = b("[data-band]"))) { S.filter = C.applyBand(S.filter, x.dataset.band); save("filter"); rerank(); render(); return; }

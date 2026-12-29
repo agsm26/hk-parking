@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeSlice, encodeSlice, parseHKTime as hk } from "../core.js";
 import { collectionReport, foldHistory, publishReport, sampleFeeds } from "../collect_patterns.mjs";
-import { arrivalEstimate, arrivalText, dayStatus, recentPatterns } from "../forecast.js";
+import { arrivalEstimate, arrivalProgress, arrivalText, dayStatus, recentPatterns } from "../forecast.js";
 
 const holidays = new Set(["2026-01-01", "2026-10-01", "2027-01-01"]);
 const dates = ["2026-08-20", "2026-08-21", "2026-08-24", "2026-08-25",
@@ -143,11 +143,64 @@ test("arrival reports observed days, frequency, source and age independently of 
     source: "carparks", confidence: "low" });
   assert.match(arrivalText(result, "en"), /3 of 4.*Low confidence.*2026-08-25/);
   assert.match(arrivalText(result, "tc"), /4 個同類日子.*3 日.*2026-08-25/);
+  assert.equal(arrivalProgress(result, "en"), "4/4 comparable days");
   const mixed = arrivalEstimate("12", history([1, 0, 1, 0]));
   assert.equal(mixed.kind, "mixed");
   const sparse = arrivalEstimate("12", history([0, 0, 0, 1, 0, 0, 0, 0]));
   assert.equal(sparse.kind, "usuallyFull");
   assert.equal(sparse.confidence, "moderate");
+  assert.equal(arrivalProgress(sparse, "tc"), "8 個同類日子（最少 4 日）");
+});
+
+test("readiness is local to a site and excludes holidays, old dates and contradictory reports", () => {
+  const data = history([0, 0, 0, 0, 0, 0]);
+  data.ids.push("other", "alias");
+  data.altIds = ["alias"];
+  data.slice.days[0].date = "2026-06-01";
+  data.holidays = new Set(["2026-08-21"]);
+  data.slice.days[2].d = "IQ=="; // 12 full, alias available, conflicting date
+  data.slice.days[3].d = "BQ=="; // 12 and other both full
+  const result = arrivalEstimate("12", data);
+  assert.equal(result.kind, "insufficient");
+  assert.equal(result.reason, "partial");
+  assert.equal(result.samples, 3);
+  assert.equal(result.latest, dates[5]);
+  assert.equal(result.confidence, null);
+  assert.equal(result.withSpaces, null);
+  assert.equal(arrivalProgress(result, "en"), "3/4 comparable days");
+  assert.equal(arrivalProgress(result, "tc"), "3/4 個同類日子");
+  assert.doesNotMatch(arrivalText(result, "en"), /usually|spaces reported|confidence/i);
+  assert.equal(arrivalEstimate("other", { ...data, altIds: [] }).samples, 1);
+  assert.equal(arrivalProgress(arrivalEstimate("absent", { ...data, altIds: [] }), "en"), "0/4 comparable days");
+});
+
+test("zero dated records are different from bad data or an ineligible arrival", () => {
+  const data = history([1, 1, 1]);
+  const check = overrides => arrivalEstimate("12", { ...data, ...overrides });
+  for (const reading of [check({ missing: true, slice: undefined }), check({ slice: { ...data.slice, version: 1 } })]) {
+    assert.equal(reading.reason, "missing");
+    assert.equal(arrivalProgress(reading, "en"), "0/4 comparable days");
+  }
+  for (const reading of [
+    check({ slice: null }), check({ ids: ["12", "12"] }),
+    check({ slice: { ...data.slice, days: [...data.slice.days, data.slice.days[0]] } }),
+    check({ holidays: new Set(["2026-09-02"]) }), check({ holidays: null }), check({ vehicleType: "motorCycle" }),
+  ]) {
+    assert.equal(reading.confidence, null);
+    assert.equal(arrivalProgress(reading, "en"), "");
+  }
+});
+
+test("a complete but stale set of dates is not enough for an arrival estimate", () => {
+  const data = history([1, 0, 2, 3]);
+  const check = day => arrivalEstimate("12", { ...data, now: hk(day + " 16:00"), arrival: hk(day + " 17:00") });
+  const stale = check("2026-09-17");
+  assert.equal(stale.kind, "stale");
+  assert.equal(stale.confidence, null);
+  assert.equal(arrivalProgress(stale, "en"), "4/4 comparable days");
+  assert.match(arrivalText(stale, "en"), /too old.*2026-08-25/);
+  assert.match(arrivalText(stale, "tc"), /過時.*2026-08-25/);
+  assert.equal(check("2026-10-27").samples, 0);
 });
 
 test("dates, not merged IDs, count as independent observations, and conflicts abstain", () => {
@@ -166,12 +219,14 @@ test("only distinct prior days inside the rolling window qualify", () => {
   const data = history([1, 1, 1, 1]);
   data.slice.days[0].date = "2026-06-01";
   assert.equal(arrivalEstimate("12", data).kind, "insufficient");
+  assert.equal(arrivalEstimate("12", data).samples, 3);
   data.slice.days[0].date = dates[0];
   data.slice.days[3].date = "2026-09-02";
   data.slice.at = "2026-09-02T09:01:00Z";
   data.now = hk("2026-09-02 17:02");
   data.arrival = hk("2026-09-02 17:30");
   assert.equal(arrivalEstimate("12", data).kind, "insufficient");
+  assert.equal(arrivalEstimate("12", data).samples, 3);
 
   const full = history(Array(8).fill(1));
   const index = { version: 1, ids: full.ids, count: 1, slices: ["0-17"] };

@@ -26,7 +26,7 @@ To ask for a commercial licence, open an issue on this repository.
 ## Third-party parts, which keep their own terms
 
 - **Transport Department data** (`api.data.gov.hk`, `resource.data.one.gov.hk`)
-  is fetched live by the app and is subject to the
+  includes bundled parking directories and live readings, subject to the
   [DATA.GOV.HK Terms and Conditions](https://data.gov.hk/en/terms-and-conditions).
 - **Lands Department basemap and labels** (`mapapi.geodata.gov.hk`) are © Lands
   Department, HKSAR Government, used under the

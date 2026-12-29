@@ -72,9 +72,11 @@ function positionsFor(ids) {
   return positions;
 }
 
-export function arrivalEstimate(id, { ids, slice, arrival, now, holidays, vehicleType = "privateCar", altIds = [] }) {
+export function arrivalEstimate(id, { ids, slice, missing, arrival, now, holidays, vehicleType = "privateCar", altIds = [] }) {
   const source = id.startsWith("meter:") ? "meters" : "carparks";
-  const unavailable = kind => ({ kind, source, samples: 0, withSpaces: 0, latest: null, confidence: null });
+  const unavailable = (kind, reason, samples = 0, latest = null) =>
+    ({ kind, reason, source, samples, withSpaces: null, latest, confidence: null });
+  const invalid = () => unavailable("insufficient", "invalid");
   if (vehicleType !== "privateCar") return unavailable("unsupported");
   if (![now, arrival].every(ms => Number.isFinite(ms) && Math.abs(ms) <= 8e15) ||
       arrival < now || arrival - now > HISTORY.horizon * DAY) {
@@ -82,22 +84,23 @@ export function arrivalEstimate(id, { ids, slice, arrival, now, holidays, vehicl
   }
   const target = dayStatus(hkDate(arrival), holidays);
   if (target !== "normal") return unavailable(target);
-  if (!slice || slice.slice !== sliceFor(arrival) || !Array.isArray(ids)) return unavailable("insufficient");
+  const index = Array.isArray(ids) && positionsFor(ids);
+  if (!index) return invalid();
+  if (missing) return unavailable("insufficient", "missing");
+  if (slice?.slice !== sliceFor(arrival)) return invalid();
   const collected = Date.parse(slice.at);
-  if (!Number.isFinite(collected) || collected > now || sliceFor(collected) !== slice.slice) return unavailable("insufficient");
-  if (now - collected > HISTORY.recent * DAY) return unavailable("stale");
-  if (slice.version !== 2 || !Array.isArray(slice.days) || slice.days.length > HISTORY.retain) return unavailable("insufficient");
+  if (!Number.isFinite(collected) || collected > now || sliceFor(collected) !== slice.slice) return invalid();
+  if (slice.version === 1) return unavailable("insufficient", "missing");
+  if (slice.version !== 2 || !Array.isArray(slice.days) || slice.days.length > HISTORY.retain) return invalid();
 
-  const index = positionsFor(ids);
   const positions = [id, ...(altIds ?? [])]
-    .filter(key => index?.has(key) && key.startsWith("meter:") === (source === "meters"))
+    .filter(key => index.has(key) && key.startsWith("meter:") === (source === "meters"))
     .map(key => index.get(key));
-  if (!positions.length) return unavailable("insufficient");
   const today = hkDate(now);
   let samples = 0, withSpaces = 0, latest = null, previous = "";
   for (const row of slice.days) {
     const bytes = decodeDay(row, slice.slice, ids.length);
-    if (!bytes || row.date <= previous || row.date > hkDate(collected)) return unavailable("insufficient");
+    if (!bytes || row.date <= previous || row.date > hkDate(collected)) return invalid();
     previous = row.date;
     if (row.date >= today || dayStatus(row.date, holidays) !== "normal") continue;
     // Merged government listings represent one car park. Conflicting
@@ -109,11 +112,25 @@ export function arrivalEstimate(id, { ids, slice, arrival, now, holidays, vehicl
     samples++;
     if (statuses.has(2)) withSpaces++;
   }
-  if (latest && Date.parse(today) - Date.parse(latest) > HISTORY.recent * DAY) return unavailable("stale");
-  if (samples < HISTORY.minimum) return unavailable("insufficient");
+  // Progress counts only usable dates for this location. A full count alone
+  // cannot override the freshness check or reveal a partial estimate.
+  if (!latest) return unavailable("insufficient", "missing");
+  if (now - collected > HISTORY.recent * DAY || Date.parse(today) - Date.parse(latest) > HISTORY.recent * DAY) {
+    return unavailable("stale", "stale", samples, latest);
+  }
+  if (samples < HISTORY.minimum) return unavailable("insufficient", "partial", samples, latest);
   const fraction = withSpaces / samples;
   const kind = fraction >= 0.7 ? "usuallyFree" : fraction <= 0.3 ? "usuallyFull" : "mixed";
   return { kind, samples, withSpaces, latest, confidence: samples >= 8 ? "moderate" : "low", source };
+}
+
+export function arrivalProgress(result, lang) {
+  const { samples, confidence, reason } = result;
+  if (!confidence && !["missing", "partial", "stale"].includes(reason)) return "";
+  if (samples > HISTORY.minimum) return lang === "en"
+    ? `${samples} comparable days (minimum ${HISTORY.minimum})` : `${samples} 個同類日子（最少 ${HISTORY.minimum} 日）`;
+  const count = `${samples}/${HISTORY.minimum}`;
+  return lang === "en" ? `${count} comparable days` : `${count} 個同類日子`;
 }
 
 export function arrivalText(result, lang) {
@@ -124,8 +141,11 @@ export function arrivalText(result, lang) {
     case "holiday": return en ? "No estimate for public holidays." : "公眾假期暫無估算。";
     case "calendar": return en ? "Holiday calendar unavailable for this date." : "未有呢日嘅假期資料。";
     case "horizon": return en ? "Choose an arrival within the next 14 days." : "請選擇未來 14 日內嘅到達時間。";
-    case "stale": return en ? "No recent history for this hour." : "呢個時段未有近期紀錄。";
-    case "insufficient": return en ? "Not enough comparable days for this hour." : "呢個時段未有足夠同類日子嘅紀錄。";
+    case "stale": return en ? `History too old. Last observed ${latest}.` : `紀錄已過時。最後紀錄 ${latest}。`;
+    case "insufficient":
+      if (result.reason === "invalid") return en ? "Could not verify the history for this hour." : "無法核實呢個時段嘅紀錄。";
+      if (result.reason === "missing") return en ? "No matching past records here." : "呢度未有符合條件嘅過往紀錄。";
+      return en ? `Last observed ${latest}.` : `最後紀錄 ${latest}。`;
   }
   const title = kind === "usuallyFree" ? (en ? "Usually has spaces" : "通常有位")
     : kind === "usuallyFull" ? (en ? "Usually full" : "通常爆滿") : (en ? "Mixed history" : "時有時冇");

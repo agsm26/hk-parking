@@ -167,10 +167,17 @@ hour by itself. Two things follow from that:
   https://github.com/agsm26/hk-parking/actions/workflows/patterns.yml and click
   **Enable workflow** (publishing a change does not restart it).
 
+Tap **V3.1** on Find Parking to see the build and collector under **App health**.
+For a website release, run `python3 check_deploy.py --live-only` to compare
+the live page, application modules, worker, manifest and parking directories.
+
 Check for a green **Scheduled** run within the last few hours. GitHub can
-delay or skip runs. On the [live status page](https://agsm26.github.io/hk-parking/data/patterns/status.json),
-look for a recent `checkedAt` with `trigger` set to `schedule`. A manual or
-push run checks the feeds but does not verify scheduling. `latestObservation`
+delay or skip either hourly request. On the [live status page](https://agsm26.github.io/hk-parking/data/patterns/status.json),
+check `lastScheduledAt` separately from `checkedAt` and `trigger`.
+A manual or push run leaves the last scheduled time intact. The dashboard
+flags a gap over two hours. `hoursLast24` counts hours with actual samples
+at the time of the report. Review `feeds.meterZones.reason`, `attempts`,
+`sourceAt` and `ageSeconds` to diagnose overnight gaps. `latestObservation`
 tracks actual history, which skips public holidays. The index can stay
 unchanged even when new dated observations are being recorded.
 

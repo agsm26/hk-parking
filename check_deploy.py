@@ -16,7 +16,7 @@ def check_pages():
     base = f"https://{owner}.github.io/{name}/"
     # Check the entry point people actually open. A matching Git tree can
     # coexist with a disabled Pages site or a previous build on the CDN.
-    for path in ("", "sw.js", "app.js", "core.js", "trip.js", "offers.js", "forecast.js", "stations.js", "manifest.json"):
+    for path in ("", "sw.js", "app.js", "core.js", "trip.js", "offers.js", "forecast.js", "stations.js", "manifest.json", "data/carparks.json", "data/meter_zones.json"):
         url = base + path
         try:
             live = get(url)
@@ -24,7 +24,7 @@ def check_pages():
             sys.exit(f"Pages unavailable at {url} ({error})")
         if live != (here / (path or "index.html")).read_bytes():
             sys.exit(f"Live file differs from this release at {url}")
-    print(f"Pages entry point, app modules, worker and manifest match at {base}")
+    print(f"Pages entry point, app modules, worker, manifest and parking directories match at {base}")
 
 
 check_pages()

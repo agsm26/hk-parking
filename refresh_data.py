@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Refresh every bundled data file, and say which operator facts are going stale.
 
-    python3 refresh_data.py            # holidays + meters + OpenStreetMap tags + staleness report
+    python3 refresh_data.py            # holidays + parking + OpenStreetMap tags + staleness report
+    python3 refresh_data.py --parking  # car park directory + meter zones only
     python3 refresh_data.py --holidays # the public holiday list only (no Node needed)
     python3 refresh_data.py --check    # report only, change nothing
 
@@ -9,6 +10,7 @@ Run it every three months (meters need Node). Afterwards: python3 publish.py.
 
 What it touches:
   data/holidays.json      Hong Kong general holidays from the government's 1823 calendar
+  data/carparks.json      bilingual Transport Department directory for offline use
   data/meter_zones.json   rebuilt from the Transport Department CSV (4.8 MB download)
   data/osm_carparks.json  height limits, capacity, hours and operator tags re-read
                           from OpenStreetMap, and each car park's district from the
@@ -22,26 +24,13 @@ import datetime, json, pathlib, subprocess, sys, urllib.request
 
 HERE = pathlib.Path(__file__).parent
 DATA = HERE / "data"
-CSV = "https://resource.data.one.gov.hk/td/psiparkingspaces/spaceinfo/parkingspaces.csv"
 HOLIDAYS = "https://www.1823.gov.hk/common/ical/en.json"
 STALE_DAYS = 180
 check_only = "--check" in sys.argv
 
 
-def meters():
-    print("meter bays: downloading the Transport Department CSV…")
-    with urllib.request.urlopen(CSV, timeout=180) as r:
-        text = r.read().decode("utf-8", "replace")
-    tmp = HERE / "_meters.csv"
-    tmp.write_text(text)
-    node = ('import("./core.js").then(C=>{const fs=require("fs");'
-            'const m=C.meterZones(fs.readFileSync("_meters.csv","utf8"));'
-            'if(!m.zones.length){console.error("no zones parsed");process.exit(1)}'
-            'fs.writeFileSync("data/meter_zones.json",JSON.stringify({at:Date.now(),'
-            'source:"resource.data.one.gov.hk/td/psiparkingspaces",zones:m.zones,index:m.index}));'
-            'console.log("  zones:",m.zones.length)})')
-    subprocess.run(["node", "-e", node], cwd=HERE, check=True)
-    tmp.unlink()
+def parking():
+    subprocess.run(["node", "refresh_parking.mjs"], cwd=HERE, check=True)
 
 
 def holidays():
@@ -76,12 +65,15 @@ def staleness():
         print(f"  none past {STALE_DAYS} days. The app flags anything older to the user anyway.")
 
 
+if "--parking" in sys.argv:
+    parking()
+    sys.exit()
 if "--holidays" in sys.argv:
     holidays()
     sys.exit()
 if not check_only:
     holidays()
-    meters()
+    parking()
     print("\nOpenStreetMap tags:")
     subprocess.run([sys.executable, "enrich_osm.py"], cwd=HERE, check=True)
 staleness()

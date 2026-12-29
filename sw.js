@@ -8,7 +8,7 @@
 //
 // Bump VERSION whenever any shell file changes; our old cache is dropped on
 // activate and the page is told an update is ready.
-const VERSION = "2026-12-25a";
+const VERSION = "2026-12-29a";
 // Every cache this app has made starts with this, back to the first version
 // (5 Sep 2026). Keep it when renaming anything, or old caches are never cleaned.
 const CACHE_PREFIX = "carpark-shell-";
@@ -18,7 +18,7 @@ const SHELL_FILES = [
   "./vendor/leaflet.js", "./vendor/leaflet.css",
   "./vendor/images/marker-icon.png", "./vendor/images/marker-icon-2x.png", "./vendor/images/marker-shadow.png",
   "./vendor/images/layers.png", "./vendor/images/layers-2x.png",
-  "./data/osm_carparks.json", "./data/osm_entrances.json", "./data/curated_carparks.json", "./data/meter_zones.json",
+  "./data/osm_carparks.json", "./data/osm_entrances.json", "./data/curated_carparks.json", "./data/carparks.json", "./data/meter_zones.json",
   "./data/holidays.json", "./data/district_fixes.json",
   "./icons/icon-192.png", "./icons/icon-512.png", "./icons/icon-maskable-512.png", "./icons/apple-touch-icon.png",
 ];
@@ -81,6 +81,8 @@ self.addEventListener("fetch", e => {
   // Keep search coordinates out of the shared cache keys.
   url.search = "";
   url.hash = "";
+  // The dashboard handles offline status itself. Never serve an old report as a new check.
+  if (url.pathname === historyPath + "status.json") return;
   const history = url.pathname.startsWith(historyPath);
   if (history || shellURLs.has(url.href)) e.respondWith(serve(e.request, url.href, history));
 });
