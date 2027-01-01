@@ -98,6 +98,15 @@ class ParkingBrowserCase(unittest.TestCase):
         expect(self.car_status).to_contain_text("Car parks · Updated")
         expect(self.meter_status).to_contain_text("Meters · Updated")
 
+    def refine_find(self, group, *choices):
+        self.page.locator(f'#panel-find [data-refine="{group}"]').click()
+        dialog = self.page.locator("dialog#refine")
+        expect(dialog).to_be_visible()
+        for selector in choices:
+            dialog.locator(selector).click()
+        dialog.locator("#refine-apply").click()
+        expect(dialog).to_be_hidden()
+
 
 class ParkingTest(ParkingBrowserCase):
     def test_full_only_does_not_recommend_or_navigate(self):
@@ -138,8 +147,7 @@ class ParkingTest(ParkingBrowserCase):
         self.open_find()
         expect(self.page.locator(METER + " .lv-limited")).to_be_visible()
         expect(self.page.locator('#panel-find .card[data-cp="30"] .lv-available')).to_be_visible()
-        self.page.locator('[data-chip="streetMeters"]').click()
-        self.page.locator('[data-band="b250"]').click()
+        self.refine_find("filters", '[data-chip="streetMeters"]', '[data-band="b250"]')
         self.page.locator(PARK).click()
         alternatives = self.page.locator("#sheet .card[data-cp]")
         expect(alternatives).to_have_count(1)

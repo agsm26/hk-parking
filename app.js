@@ -1,6 +1,7 @@
 // app.js — the screen. Everything that decides is in core.js; this file fetches,
 // stores and draws. Plain DOM, no framework, so it stays readable and small.
 import * as C from "./core.js";
+import { icon } from "./icons.js";
 import { STATIONS, STATION_RADIUS_METRES, stationMatches, stationParking, stationPlace, stationWalk } from "./stations.js";
 import * as Trip from "./trip.js";
 import { parkingOffers } from "./offers.js";
@@ -18,7 +19,7 @@ const FEEDS = {
   meterOcc: "https://resource.data.one.gov.hk/td/psiparkingspaces/occupancystatus/occupancystatus.csv",
 };
 const REFRESH = { info: 6 * 3600e3, meters: 24 * 3600e3, metersSnapshot: 7 * 86400e3, vacancy: 60e3, meterVac: 120e3 };
-const APP_VERSION = "2026-12-29b";                       // stamped by bump.py together with sw.js
+const APP_VERSION = "2027-01-01a";                       // stamped by bump.py together with sw.js
 const RELEASE = "V3.1";
 const REPO_URL = "https://github.com/agsm26/hk-parking";  // issue reports go here
 const FETCH_TIMEOUT = 8000;
@@ -240,7 +241,9 @@ function chatRender() {
   log.scrollTop = log.scrollHeight;
 }
 function chatLabels() {
-  $("chat-title").textContent = "💬 " + L_("Assistant", "小助手"); $("chat-close").textContent = L_("Close", "關閉");
+  $("chat-fab").innerHTML = icon("chat", 22); $("map-locate").innerHTML = icon("locate", 22);
+  $("map-locate").setAttribute("aria-label", L_("Recenter", "返回目前位置"));
+  $("chat-title").textContent = L_("Assistant", "小助手"); $("chat-close").textContent = L_("Close", "關閉");
   $("chat-reset").setAttribute("aria-label", L_("New conversation", "重新開始")); $("chat-in").placeholder = L_("Ask about a car park…", "問下停車場…");
   $("chat-in").setAttribute("aria-label", L_("Message", "訊息")); $("chat-send").setAttribute("aria-label", L_("Send", "傳送"));
   $("chat-fab").setAttribute("aria-label", L_("Assistant: ask a question or report an error", "小助手：查詢或報告錯誤"));
@@ -835,7 +838,7 @@ function vacancyStatusHTML() {
 }
 
 // ------------------------------------------------------------- render ----
-const LEVEL_ICON = { available: "✓", limited: "!", full: "✕", unknown: "?" };
+
 
 function entranceLabel(cp) {
   const confidence = C.entranceConfidence?.(cp);
@@ -854,63 +857,154 @@ function navLabel(cp) {
 }
 
 function badge(r, large = false) {
-  const lv = r.level, c = r.reading?.count, en = S.lang === "en";
-  const head = (lv === "available" || lv === "limited") ? (c != null ? c : L_("Spaces", "有位")) : lv === "full" ? L_("Full", "爆滿") : "—";
-  const cap = lv === "available" ? (c == null ? L_("available", "有位") : L_("spaces", "個位")) : lv === "limited" ? L_("left", "剩餘") : lv === "full" ? L_("no spaces", "冇位") : L_("no live data", "冇即時資料");
-  return `<div class="badge${large ? " large" : ""} lv-${lv}" aria-label="${esc(T_(C.LEVEL_LABEL[lv]))}"><b><span aria-hidden="true">${LEVEL_ICON[lv]}</span>${esc(head)}</b><small>${esc(cap)}</small></div>`;
+  const lv = r.level, c = r.reading?.count;
+  const head = (lv === "available" || lv === "limited") ? (c ?? "✓") : lv === "full" ? L_("Full", "爆滿") : "—";
+  const cap = lv === "available" ? (c == null ? L_("available", "有位") : L_(c === 1 ? "space" : "spaces", "個位")) : lv === "limited" ? L_(c == null ? "limited" : "left", c == null ? "少量" : "剩餘") : lv === "full" ? L_("no spaces", "冇位") : L_("no live data", "冇即時資料");
+  return `<div class="badge${large ? " large" : ""} lv-${lv}"><b>${esc(head)}</b><small>${esc(cap)}</small></div>`;
 }
-function freshHTML(r) { return `<span class="fresh ${r.fresh}">${r.fresh === "live" ? "●" : "◔"} ${esc(C.freshnessText(r.fresh, r.reading?.updatedAt, S.now, S.lang))}</span>`; }
+function freshHTML(r) { return `<span class="fresh ${r.fresh}"><i aria-hidden="true"></i>${esc(C.freshnessText(r.fresh, r.reading?.updatedAt, S.now, S.lang))}</span>`; }
 function cardHTML(r, extra = "") {
   const cp = r.cp, fav = S.favs.some(f => f.id === cp.id);
   const tags = [];
-  if (cp.kind === "onStreetMeter") tags.push(`<span class="tag">P ${esc(L_(`Street meters · ${cp.bayCount} bays`, `路邊咪錶 · ${cp.bayCount} 個位`))}</span>`);
-  else if (r.fit.kind !== "notConfirmed" || cp.height.metres != null) tags.push(`<span class="tag ${r.fit.kind === "fits" ? "ok" : r.fit.kind === "tight" ? "warn" : r.fit.kind === "doesNotFit" ? "full" : ""}">↕ ${esc(C.heightText(cp.height, S.lang))}</span>`);
-  if (r.stay) tags.push(`<span class="tag ${r.stay.tooLong ? "warn" : ""}">$ ${esc(C.stayText(r.stay, S.stay, S.lang))}</span>`);   // Cheapest: the whole stay
-  else if (r.estHourly != null) tags.push(`<span class="tag">$ ${esc(fmtHourly(r.estHourly, r.hourlyIsEstimate))}</span>`);
+  if (cp.kind === "onStreetMeter") tags.push(`<span class="tag">${icon("parking", 15)} ${esc(L_(`Street meters · ${cp.bayCount} bays`, `路邊咪錶 · ${cp.bayCount} 個位`))}</span>`);
+  else if (r.fit.kind !== "notConfirmed" || cp.height.metres != null) tags.push(`<span class="tag ${r.fit.kind === "fits" ? "ok" : r.fit.kind === "tight" ? "warn" : r.fit.kind === "doesNotFit" ? "full" : ""}">${icon("heightFits", 15)} ${esc(C.heightText(cp.height, S.lang))}</span>`);
+  if (r.stay) tags.push(`<span class="tag ${r.stay.tooLong ? "warn" : ""}">${esc(C.stayText(r.stay, S.stay, S.lang))}</span>`);   // Cheapest: the whole stay
+  else if (r.estHourly != null) tags.push(`<span class="tag rate">${esc(fmtHourly(r.estHourly, r.hourlyIsEstimate))}</span>`);
   const v = vehicle(), ev = C.evAvailability?.(cp, v?.type || "privateCar", r.reading, S.now);
   if (ev) {
     const vacancy = ev.free == null ? L_("EV vacancy unknown", "電動車空位不詳")
       : L_(`${ev.free} EV ${ev.free === 1 ? "bay" : "bays"} vacant`, `電動車空位 ${ev.free} 個`);
-    const tag = `<span class="tag${ev.free === 0 ? " full" : ""}" data-ev-tag>⚡ ${esc(vacancy)}</span>`;
+    const tag = `<span class="tag${ev.free === 0 ? " full" : ""}" data-ev-tag>${icon("evCharging", 15)} ${esc(vacancy)}</span>`;
     if (S.filter.evCharging || v?.needsEVCharging) tags.unshift(tag); else tags.push(tag);
   }
-  if (cp.isMall) tags.push(`<span class="tag">🛍 ${esc(L_("Mall", "商場"))}</span>`);
+  if (cp.isMall) tags.push(`<span class="tag">${icon("mallParking", 15)} ${esc(L_("Mall", "商場"))}</span>`);
   const vc = visitCount(cp.id);
-  if (vc) tags.push(`<span class="tag ok">Ⓟ ${esc(vc >= 2 ? L_(`Parked ${vc}×`, `泊過 ${vc} 次`) : L_("Parked before", "泊過"))}</span>`);
-  if (C.isInfoOnly(cp)) tags.push(`<span class="tag">📄 ${esc(L_("Info only", "只有資料"))}</span>`);
-  const ptag = C.patternTag(pat(cp.id), S.lang); if (ptag) tags.push(`<span class="tag hist">📈 ${esc(ptag)}</span>`);
+  if (vc) tags.push(`<span class="tag ok">${icon("parking", 15)} ${esc(vc >= 2 ? L_(`Parked ${vc}×`, `泊過 ${vc} 次`) : L_("Parked before", "泊過"))}</span>`);
+  if (C.isInfoOnly(cp)) tags.push(`<span class="tag">${icon("info", 15)} ${esc(L_("Info only", "只有資料"))}</span>`);
+  const ptag = C.patternTag(pat(cp.id), S.lang); if (ptag) tags.push(`<span class="tag hist">${icon("chart", 15)} ${esc(ptag)}</span>`);
   if (r.isOpen === false) tags.push(`<span class="tag full">${esc(L_("Closed", "閂咗"))}</span>`);
+  if (r.isOpen && extra === "rec") tags.push(`<span class="tag">${icon("openNow", 15)} ${esc(L_("Open now", "開放中"))}</span>`);
   const entrance = entranceLabel(cp);
-  if (entrance) tags.push(`<span class="tag">📍 ${esc(entrance)}</span>`);
+  if (entrance) tags.push(`<span class="tag">${icon("pin",15)} ${esc(entrance)}</span>`);
   return `<button class="card ${extra}" data-cp="${esc(cp.id)}">
-    <div class="card-top"><div class="card-name"><h2>${fav ? "★ " : ""}${esc(T_(cp.name))}</h2><p>${esc(T_(cp.address))}</p>
-      <div class="meta">${r.dist != null ? `<span title="${esc(L_("Straight-line distance", "直線距離"))}">➤ ${esc(C.fmtDist(r.dist, S.lang))}</span>` : ""}${freshHTML(r)}</div></div>${badge(r)}</div>
+    <div class="card-top"><div class="card-name"><h2>${fav ? icon("star", 16) : ""}${esc(T_(cp.name))}</h2><p>${esc(T_(cp.address))}</p>
+      <div class="meta">${r.dist != null ? `<span title="${esc(L_("Straight-line distance", "直線距離"))}">${icon("navigate",14)} ${esc(C.fmtDist(r.dist, S.lang))}</span>` : ""}${freshHTML(r)}</div></div>${badge(r)}</div>
     <div class="tags">${tags.join("")}</div></button>`;
 }
 const fmtHourly = (hkd, est) => { const v = Number.isInteger(hkd) ? `$${hkd}` : `$${hkd.toFixed(1)}`; const b = L_(`${v}/hr`, `${v}/小時`); return est ? L_(`${b} est.`, `約 ${b}`) : b; };
 
-// Every sort, filter and distance on screen at once, no sideways scrolling:
-// a labelled row each, so the one you want is found by its row name.
-function filtersHTML(withSort) {
-  const f = S.filter, band = C.bandOf(f), n = C.filterActiveCount(f);
-  const row = (label, body) => `<div class="frow"><span class="flbl" aria-hidden="true">${esc(label)}</span>${body}</div>`;
-  let h = `<div class="filters">`;
-  if (withSort) h += row(L_("Sort", "排序"), `<div class="seg" role="radiogroup" aria-label="${esc(L_("Sort", "排序"))}">${C.SORT_CHOICES.map(s => `<button role="radio" data-sort="${s.id}" aria-checked="${S.sort === s.id}">${esc(T_(s.label))}</button>`).join("")}</div>`);
-  // Cheapest compares what the whole stay costs, so it asks how long.
-  if (withSort && S.sort === "lowestCost" && stayCosts()) h += row(L_("Stay", "停泊"), `<div class="seg" role="radiogroup" aria-label="${esc(L_("How long you'll stay", "停泊幾耐"))}">${C.STAY_CHOICES.map(m => `<button role="radio" data-stay="${m}" aria-checked="${S.stay === m}">${esc(L_(`${m / 60} h`, `${m / 60}小時`))}</button>`).join("")}</div>`);
-  h += row(L_("Show", "篩選"), `<div class="tiles" role="group" aria-label="${esc(L_("Filters", "篩選"))}">${C.FILTER_TILES.map(id => { const c = C.CHIPS.find(x => x.id === id);
-    return `<button class="tile" data-chip="${id}" aria-pressed="${C.chipIsOn(id, f, S.sort)}" aria-label="${esc(T_(c.label))}"><span class="ic" aria-hidden="true">${c.icon}</span><span>${esc(T_(c.short || c.label))}</span></button>`; }).join("")}</div>`);
-  h += row(L_("Within", "距離"), `<div class="seg" role="radiogroup" aria-label="${esc(L_("Distance", "距離"))}">${C.DISTANCE_BANDS.map(b => `<button role="radio" data-band="${b.id}" aria-checked="${band === b.id}" aria-label="${esc(T_(b.label))}">${esc(T_(b.short || b.label))}</button>`).join("")}</div>`);
-  if (n) { const d = f.districts?.length ? C.DISTRICTS.find(x => x.id === f.districts[0]) : null;
-    h += `<div class="factive"><span>${esc(L_(`${n} filter${n > 1 ? "s" : ""} on`, `已開 ${n} 個篩選`))}${d ? ` · ${esc(L_("District: ", "地區："))}${esc(T_(d.name))}` : ""}</span><button data-act="resetFilters">${esc(L_("Clear all", "全部清除"))}</button></div>`; }
-  return h + `</div>`;
+// Only the controls on the active screen open the shared sheet. A draft
+// lives outside the panels so a feed update never commits or loses edits.
+function filterBar() {
+  const band = C.bandOf(S.filter), zone = C.DISTANCE_BANDS.find(b => b.id === band);
+  const n = C.filterActiveCount(S.filter) - (band !== "all" ? 1 : 0);
+  const sort = C.SORT_CHOICES.find(s => s.id === S.sort);
+  const title = S.sort === "bestMatch" ? T_(C.SORT_LABEL.bestMatch) : sort ? T_(sort.label)
+    : S.sort === "highestClearance" ? L_("Clearance", "限高") : L_("Latest", "最新");
+  const label = band === "all" || !zone ? L_("Distance", "距離") : T_(zone.short);
+  const control = (id, active, content) =>
+    `<button class="refine-button${active ? " selected" : ""}" data-refine="${id}" aria-haspopup="dialog" aria-controls="refine">${content}</button>`;
+  return `<div class="refine-bar">
+    ${control("filters", n, icon("sliders", 17) + esc(L_("Filters", "篩選")) + (n ? `<b>${n}</b>` : ""))}
+    ${control("sort", S.sort !== "bestMatch", esc(title) + icon("chevron", 15))}
+    ${control("distance", band !== "all", esc(label) + icon("chevron", 15))}
+  </div>`;
 }
+
+let refinement;
+const refine = document.createElement("dialog");
+refine.id = "refine";
+refine.setAttribute("aria-labelledby", "refine-title");
+document.body.append(refine);
+function showRefinement(group) {
+  refinement = { group, filter: S.filter, sort: S.sort, stay: S.stay };
+  const radio = (key, value, text) => `<button role="radio" data-${key}="${value}">${esc(text)}</button>`;
+  const section = (title, cls, contents, role = "radiogroup") => `<section class="${cls}"><h3>${esc(title)}</h3>
+    <div role="${role}" aria-label="${esc(title)}">${contents}</div></section>`;
+  const options = {
+    sort: section(L_("Sort by", "排序"), "sort-options", C.SORTS.map(id =>
+      radio("sort", id, T_(C.SORT_LABEL[id]))).join("")) +
+      section(L_("Length of stay", "停泊時間"), "stay-options", C.STAY_CHOICES.map(m =>
+        radio("stay", m, L_(`${m / 60} h`, `${m / 60}小時`))).join("")),
+    distance: section(L_("Within", "距離範圍"), "radius-options", C.DISTANCE_BANDS.map(b =>
+      `<button role="radio" data-band="${b.id}" aria-label="${esc(T_(b.label))}">${esc(T_(b.short))}</button>`).join("")),
+    filters: section(L_("Parking options", "泊車選項"), "chip-options", C.FILTER_TILES.map(id => {
+      const c = C.CHIPS.find(x => x.id === id);
+      const name = id === "streetMeters" ? L_("Include meters", "包括咪錶") : T_(c.label);
+      return `<button data-chip="${id}">${icon(id === "streetMeters" ? "parking" : id, 17)}${esc(name)}</button>`;
+    }).join(""), "group"),
+  };
+  const order = [group, ...Object.keys(options).filter(key => key !== group)];
+  refine.innerHTML = `<div class="refine-head"><h2 id="refine-title">${esc(L_("Sort & filter", "排序及篩選"))}</h2>
+    <button id="refine-cancel" aria-label="${esc(L_("Cancel", "取消"))}" autofocus>${icon("close")}</button></div>
+    <div class="refine-body">${order.map(k => options[k]).join("")}<p id="refine-district" class="note"></p></div>
+    <div class="refine-foot"><button id="refine-clear">${esc(L_("Reset all", "全部重設"))}</button>
+    <button class="primary" id="refine-apply">${esc(L_("Apply", "套用"))}</button></div>`;
+  syncRefinement();
+  refine.showModal();
+}
+
+function syncRefinement() {
+  const { filter, sort, stay } = refinement;
+  const district = C.DISTRICTS.find(d => d.id === filter.districts?.[0]);
+  $("refine-district").textContent = district ? L_("District · ", "地區 · ") + T_(district.name) : "";
+  refine.querySelector(".stay-options").hidden = sort !== "lowestCost" || !stayCosts();
+  for (const [key, value] of Object.entries({ sort, stay, band: C.bandOf(filter) })) {
+    for (const btn of refine.querySelectorAll(`[data-${key}]`)) {
+      const selected = btn.dataset[key] === String(value);
+      btn.setAttribute("aria-checked", String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+    }
+  }
+  for (const btn of refine.querySelectorAll("[data-chip]")) {
+    btn.setAttribute("aria-pressed", C.chipIsOn(btn.dataset.chip, filter, sort));
+  }
+}
+
+refine.addEventListener("click", e => {
+  const btn = e.target.closest("button");
+  if (!btn) {
+    if (e.target === refine && e.clientY < refine.getBoundingClientRect().top) refine.close();
+    return;
+  }
+  const d = refinement, { chip, band, sort, stay } = btn.dataset;
+  if (btn.id === "refine-cancel") return refine.close();
+  if (btn.id === "refine-apply") {
+    for (const key of ["filter", "sort", "stay"]) { S[key] = d[key]; save(key); }
+    rerank(); render(); refine.close();
+    return;
+  }
+  if (btn.id === "refine-clear") {
+    d.filter = { ...C.DEFAULT_FILTER(), vehicleType: S.filter.vehicleType };
+    d.sort = "bestMatch"; d.stay = 120;
+  }
+  if (chip) {
+    const change = C.applyChip(chip, d.filter, d.sort, !C.chipIsOn(chip, d.filter, d.sort));
+    d.filter = change.f; d.sort = change.sort;
+  }
+  if (band) d.filter = C.applyBand(d.filter, band);
+  if (sort) d.sort = sort;
+  if (stay) d.stay = Number(stay);
+  syncRefinement();
+});
+refine.addEventListener("keydown", e => {
+  const step = { ArrowDown: 1, ArrowUp: -1, ArrowRight: 1, ArrowLeft: -1 }[e.key];
+  if (!step || e.target.getAttribute("role") !== "radio") return;
+  e.preventDefault();
+  const buttons = [...e.target.parentNode.children];
+  const next = buttons[(buttons.indexOf(e.target) + step + buttons.length) % buttons.length];
+  next.click(); next.focus();
+});
+refine.addEventListener("close", () => {
+  document.querySelector(`.panel.on [data-refine="${refinement.group}"]`)?.focus({ preventScroll: true });
+  refinement = null;
+});
 
 function plannerButton(r, purpose, style = "secondary") {
   const name = T_(r.cp.name);
   const label = purpose === "primary" ? navLabel(r.cp) : L_("Navigate to backup", "導航去後備停車場");
   return `<button class="${style}" data-planner-action="${purpose}" data-nav="${esc(r.id)}"
-    aria-label="${esc(`${label} · ${name}`)}">➤ ${esc(label)}</button>`;
+    aria-label="${esc(`${label} · ${name}`)}">${icon("navigate",17)} ${esc(label)}</button>`;
 }
 
 function backupHTML(backup) {
@@ -964,12 +1058,11 @@ async function editTrip() {
 }
 
 function tripControlHTML(trip) {
-  if (!stayCosts()) return "";
-  return trip ? `<div class="trip-controls">
+  if (!stayCosts() || !trip) return "";
+  return `<div class="trip-controls">
     <p class="note">${esc(`${hkt(trip.arrival)} → ${hkt(trip.departure)} · ${L_("Hong Kong time", "香港時間")}`)}</p>
-    <div class="row2"><button class="secondary" data-act="editTrip">${esc(L_("Edit stay", "修改泊車時間"))}</button>
-      <button class="quiet" data-act="clearTrip">${esc(L_("Clear plan", "清除計劃"))}</button></div>
-  </div>` : `<button class="secondary trip-start" data-act="editTrip">${esc(L_("Plan a stay", "計劃泊車"))}</button>`;
+    <button class="quiet" data-act="clearTrip">${esc(L_("Clear plan", "清除計劃"))}</button>
+  </div>`;
 }
 
 function quotePrice(quote) {
@@ -1112,6 +1205,57 @@ function detailTripHTML(cp) {
 
 const tripControls = (node) => [...(node?.querySelectorAll("button, summary, a") || [])];
 
+function homeHeader(trip) {
+  const place = S.origin.type === "place", station = activeStation();
+  const location = place ? L_("Destination", "目的地") : originPoint() ? L_("Current location", "目前位置") : L_("Hong Kong", "香港");
+  const rideLabel = station ? L_("Change station", "轉車站") : L_("Park & Ride", "泊車轉乘");
+  return `<header class="harbour">
+    <div class="brand-row">
+      <div class="brand"><span aria-hidden="true">P</span>Car Park HK</div>
+      <button data-tab="more" class="version-link" aria-label="${esc(L_("App health and version", "應用程式狀態及版本"))} ${RELEASE}"><span>${RELEASE}${icon("right", 12)}</span></button>
+    </div>
+    <h1 id="h-find">${esc(L_("Find parking", "搵車位"))}</h1>
+    <div class="origin">${icon("pin", 15)}<span>${esc(location)}</span></div>
+    <div class="destination">
+      <button class="searchbox" id="open-search">${icon("search", 22)}${place
+        ? `<span class="val">${esc(originLabel())}</span>`
+        : `<span class="ph">${esc(L_("Where are you going?", "你去邊度？"))}</span>`}</button>
+      <button id="use-loc" aria-label="${esc(L_("Use current location", "用而家位置"))}">${icon("locate", 22)}</button>
+    </div>
+  </header>
+  <div class="shortcuts">
+    <button id="find-now"><span>${icon("radar", 23)}</span>${esc(L_("Find now", "即刻搵位"))}</button>
+    <button id="open-stations" aria-label="${esc(rideLabel + L_(", park near an MTR station", "，港鐵站附近泊車"))}"><span>${icon("train", 23)}</span>${esc(rideLabel)}</button>
+    ${stayCosts() ? `<button data-act="editTrip"><span>${icon("calendar", 22)}</span>${esc(trip ? L_("Edit stay", "修改泊車") : L_("Plan a stay", "計劃泊車"))}</button>` : ""}
+  </div>
+  ${filterBar()}
+  ${stationPanelHTML()}
+  ${tripControlHTML(trip)}`;
+}
+
+// One compact timestamp when both downloads are current. Stale, missing and
+// offline reports always show the two feeds separately.
+let feedExpanded = false;
+function feedSummary() {
+  const feeds = Object.values(S.vacancyFeeds);
+  const oldest = Math.min(...feeds.map(f => Math.min(f.sourceAt ?? Infinity, f.at || 0)));
+  const healthy = S.online && feeds.every(f => f.state === "updated") && S.now - oldest <= C.FRESH.live;
+  const minutes = Math.floor(Math.max(0, S.now - oldest) / 60000);
+  const age = minutes < 1 ? L_("Updated just now", "剛剛更新") : L_(`Updated ${minutes} min ago`, `${minutes} 分鐘前更新`);
+  return `<div class="feed-summary">
+    ${healthy ? `<button id="feed-summary" aria-controls="feed-times" aria-expanded="${feedExpanded}"><i></i>${esc(age)}${icon("chevron", 13)}</button>` : ""}
+    <div id="feed-times" ${healthy && !feedExpanded ? "hidden" : ""}>${vacancyStatusHTML()}</div>
+  </div>`;
+}
+
+
+// Count, distance, freshness and past visits are already visible on the card.
+function recommendationNotes(r) {
+  const shown = ["available", "limited", "nearby", "atLocation", "live", "open", "parkOften", "parkedBefore"];
+  const extra = r.reasons.filter(([key]) => !shown.includes(key)).map(reason => C.reasonText(reason, S.lang)).filter(Boolean);
+  return extra.length ? `<p class="reasons">${esc(extra.join(" · "))}</p>` : "";
+}
+
 function renderFind() {
   const el = $("panel-find");
   const reason = emptyReason(), r0 = recommended();
@@ -1123,8 +1267,8 @@ function renderFind() {
   const tripFocus = tripControls(priorTripRow).indexOf(active);
   const trip = currentTrip();
   let body = "";
-  const offlineBar = !S.online ? `<div class="offline-bar" role="status">📡 ${esc(L_("You're offline. Showing the last data received; counts may be out of date.", "你而家離線。顯示最後收到嘅資料，數字可能已過時。"))}</div>` : "";
-  if (reason === "loading") body = `<div class="state"><div class="ic">⏳</div><p>${esc(L_("Loading live car park data…", "載入緊即時車位資料…"))}</p></div>`;
+  const offlineBar = !S.online ? `<div class="offline-bar" role="status">${icon("network",17)} ${esc(L_("You're offline. Showing the last data received; counts may be out of date.", "你而家離線。顯示最後收到嘅資料，數字可能已過時。"))}</div>` : "";
+  if (reason === "loading") body = `<div class="state"><div class="loading-ring" aria-hidden="true"></div><p>${esc(L_("Loading live car park data…", "載入緊即時車位資料…"))}</p></div>`;
   else if (reason) body = emptyStateHTML(reason);
   else {
     const place = S.origin.type === "place" ? S.origin.place : null;
@@ -1135,27 +1279,22 @@ function renderFind() {
     const hid = C.hiddenNearer ? C.hiddenNearer(S.filter, S.all, S.ranked) : null;
     if (hid) { const names = [...new Set(hid.keys.map(k => T_(C.FILTER_NAME[k] || C.lt("other filters", "其他篩選"))))].join(L_(", ", "、")), d = C.fmtDist(hid.nearest, S.lang);
       body += `<div class="hidden-near" role="status"><span>ⓘ ${esc(L_(`${hid.count} nearer place${hid.count > 1 ? "s" : ""} with spaces (closest ${d}) hidden by: ${names}`, `有 ${hid.count} 個更近又有位嘅地方（最近 ${d}）被篩選隱藏：${names}`))}</span><button data-unhide="${esc(hid.keys.join(","))}">${esc(L_("Show them", "顯示"))}</button></div>`; }
-    if (r0) body += `<h2 class="sect" id="parking-recommendation" tabindex="-1"><span class="accent">✦ ${esc(L_("Recommended now", "而家最推薦"))}</span></h2>${cardHTML(r0, "rec")}
-      <p class="reasons">${esc(r0.reasons.slice(0, 4).map(x => C.reasonText(x, S.lang)).join(" · "))}</p>
-      <div class="row2">${plannerButton(r0, "primary", "primary")}<button class="secondary" data-cp="${esc(r0.id)}">ⓘ ${esc(L_("Details", "詳情"))}</button></div>
+    if (r0) body += `<div class="result-heading"><h2 id="parking-recommendation" tabindex="-1">${icon("spark", 19)}${esc(L_("Top pick", "而家最推薦"))}</h2>${feedSummary()}</div>
+      <section class="top-pick" aria-labelledby="parking-recommendation">${cardHTML(r0, "rec")}
+      ${recommendationNotes(r0)}
+      <div class="row2">${plannerButton(r0, "primary", "primary")}<button class="secondary" data-cp="${esc(r0.id)}">${esc(L_("Details", "詳情"))}${icon("right", 15)}</button></div></section>
       ${backupHTML(backup)}`;
     else body += `<p class="note">${esc(L_("No confirmed spaces match your filters.", "暫時冇符合篩選條件嘅已確認空位。"))}</p>`;
     const others = S.ranked.filter(r => r.id !== r0?.id && r.id !== backup?.id);
     const here = others.filter(r => r.dist != null && r.dist <= 250).sort((a, b) => a.dist - b.dist).slice(0, 3);
-    if (here.length) body += `<div class="sect"><span>📍 ${esc(L_("Right here (within 250 m)", "就喺呢度（250 米內）"))}</span></div>${here.map(r => cardHTML(r)).join("")}`;
+    if (here.length) body += `<div class="sect"><span>${icon("pin", 16)} ${esc(L_("Right here (within 250 m)", "就喺呢度（250 米內）"))}</span></div>${here.map(r => cardHTML(r)).join("")}`;
     const rest = others.filter(r => !here.includes(r));
     body += `<div class="sect"><span>${esc(L_(`Nearby, ranked by ${T_(C.SORT_LABEL[S.sort]).toLowerCase()}`, `附近 · 按${T_(C.SORT_LABEL[S.sort])}排序`))}</span><small>${rest.length}</small></div>`;
     body += rest.slice(0, S.limit || 20).map(r => cardHTML(r)).join("");
     if (rest.length > (S.limit || 20)) body += `<button class="more" id="more">${esc(L_(`Show ${Math.min(20, rest.length - (S.limit || 20))} more`, `睇多 ${Math.min(20, rest.length - (S.limit || 20))} 個`))}</button>`;
   }
-  el.innerHTML = `<div class="page-heading"><h1 id="h-find">${esc(L_("Find Parking", "搵車位"))}</h1>
-    <button data-tab="more" class="version-link" aria-label="${esc(L_("App health and version", "應用程式狀態及版本"))} ${RELEASE}"><span>${RELEASE} ›</span></button></div>
-    <button class="searchbox" id="open-search"><span aria-hidden="true">🔍</span>${S.origin.type === "place" ? `<span class="val">${esc(originLabel())}</span><span class="loc" id="use-loc" role="button" aria-label="${esc(L_("Use current location", "用而家位置"))}">➤</span>` : `<span class="ph">${esc(L_("Where are you going?", "你去邊度？"))}</span>`}</button>
-    ${stationPanelHTML()}
-    ${tripControlHTML(trip)}
-    ${filtersHTML(true)}
-    <button class="primary" id="find-now">Ⓟ ${esc(L_("Find Parking Now", "即刻搵位"))}</button>
-    <div class="status">${vacancyStatusHTML()}<span><button data-sort-menu>⇅ ${esc(T_(C.SORT_LABEL[S.sort]))}</button> · <button data-tab="map">🗺 ${esc(L_("Map", "地圖"))}</button></span></div>
+  el.innerHTML = `${homeHeader(trip)}
+    ${r0 ? "" : feedSummary()}
     ${offlineBar}${S.directoryFallback ? `<p class="note">${esc(L_("Using the saved car park directory. Check posted rates.", "使用已儲存嘅停車場名錄，收費請以現場為準。"))}</p>` : ""}${tripComparisonHTML(trip)}${body}
     <footer class="attr">${esc(L_("Live data: Transport Department via DATA.GOV.HK · Map © Lands Department (CSDI) · Other car parks © OpenStreetMap contributors · Distances are straight-line, not driving distance · Estimates only, verify on site.", "即時資料：運輸署（資料一線通）· 地圖 © 地政總署（空間數據共享平台）· 其他停車場 © OpenStreetMap 貢獻者 · 距離為直線而非行車距離 · 只供參考，以現場為準。"))}</footer>`;
   if (action || backupCard) {
@@ -1171,18 +1310,18 @@ function renderFind() {
 }
 
 function emptyStateHTML(reason) {
-  const st = (ic, h, p, btn, act) => `<div class="card"><div class="state"><div class="ic" aria-hidden="true">${ic}</div><h3>${esc(h)}</h3><p>${esc(p)}</p>${btn ? `<button class="primary" data-act="${act}">${esc(btn)}</button>` : ""}</div></div>`;
+  const st = (ic, h, p, btn, act) => `<div class="card"><div class="state"><div class="ic" aria-hidden="true">${icon(ic,34)}</div><h3>${esc(h)}</h3><p>${esc(p)}</p>${btn ? `<button class="primary" data-act="${act}">${esc(btn)}</button>` : ""}</div></div>`;
   switch (reason) {
-    case "outsideHK": return st("🌏", L_("You're outside Hong Kong", "你唔喺香港"), L_("This app covers Hong Kong car parks only. Search a Hong Kong destination to plan ahead.", "呢個 app 只涵蓋香港停車場。可以搜尋香港目的地預先計劃。"), L_("Search a destination", "搜尋目的地"), "search");
-    case "denied": return st("📍", L_("Location not available", "攞唔到位置"), L_("Location is off for this app. Search a destination, or allow location in your browser settings.", "定位已關閉。可以搜尋目的地，或者喺瀏覽器設定允許定位。"), L_("Search a destination", "搜尋目的地"), "search");
-    case "noLocation": return S.onboarded ? st("📍", L_("Where are you?", "你喺邊？"), L_("Allow location to see car parks near you, or search a destination.", "允許定位以顯示附近車位，或者搜尋目的地。"), L_("Allow location", "允許定位"), "locate")
-      : `<div class="card"><div class="state"><div class="ic" aria-hidden="true">📍</div><h3>${esc(L_("Find spaces near you", "搵附近車位"))}</h3><p>${esc(L_("The app asks for your location to rank car parks by distance. It is used only while the app is open and never leaves this phone.", "app 會要求定位，用嚟按距離排列停車場。只會喺開啟時使用，唔會離開呢部手機。"))}</p><button class="primary" data-act="locate">${esc(L_("Allow location", "允許定位"))}</button><p style="margin:10px 0 0"><button data-act="search" style="color:var(--accent);font-weight:600;min-height:44px">${esc(L_("Search a destination instead", "改為搜尋目的地"))}</button></p></div></div>`;
-    case "offline": return st("📡", L_("Can't reach the parking feed", "連唔到車位資料"), L_("Check your connection and try again. Nothing is cached yet.", "請檢查網絡再試。暫時未有快取資料。"), L_("Try again", "再試一次"), "retry");
-    case "feedEmpty": return st("📭", L_("No car parks in the feed", "資料庫暫時冇停車場"), L_("The government feed returned nothing. Try again in a minute.", "政府資料暫時冇內容，請稍後再試。"), L_("Try again", "再試一次"), "retry");
+    case "outsideHK": return st("map", L_("You're outside Hong Kong", "你唔喺香港"), L_("This app covers Hong Kong car parks only. Search a Hong Kong destination to plan ahead.", "呢個 app 只涵蓋香港停車場。可以搜尋香港目的地預先計劃。"), L_("Search a destination", "搜尋目的地"), "search");
+    case "denied": return st("pin", L_("Location not available", "攞唔到位置"), L_("Location is off for this app. Search a destination, or allow location in your browser settings.", "定位已關閉。可以搜尋目的地，或者喺瀏覽器設定允許定位。"), L_("Search a destination", "搜尋目的地"), "search");
+    case "noLocation": return S.onboarded ? st("pin", L_("Where are you?", "你喺邊？"), L_("Allow location to see car parks near you, or search a destination.", "允許定位以顯示附近車位，或者搜尋目的地。"), L_("Allow location", "允許定位"), "locate")
+      : `<div class="card"><div class="state"><div class="ic" aria-hidden="true">${icon("locate",34)}</div><h3>${esc(L_("Find spaces near you", "搵附近車位"))}</h3><p>${esc(L_("The app asks for your location to rank car parks by distance. It is used only while the app is open and never leaves this phone.", "app 會要求定位，用嚟按距離排列停車場。只會喺開啟時使用，唔會離開呢部手機。"))}</p><button class="primary" data-act="locate">${esc(L_("Allow location", "允許定位"))}</button><p style="margin:10px 0 0"><button data-act="search" style="color:var(--accent);font-weight:600;min-height:44px">${esc(L_("Search a destination instead", "改為搜尋目的地"))}</button></p></div></div>`;
+    case "offline": return st("network", L_("Can't reach the parking feed", "連唔到車位資料"), L_("Check your connection and try again. Nothing is cached yet.", "請檢查網絡再試。暫時未有快取資料。"), L_("Try again", "再試一次"), "retry");
+    case "feedEmpty": return st("parking", L_("No car parks in the feed", "資料庫暫時冇停車場"), L_("The government feed returned nothing. Try again in a minute.", "政府資料暫時冇內容，請稍後再試。"), L_("Try again", "再試一次"), "retry");
     case "outOfBand": { const lbl = T_(C.DISTANCE_BANDS.find(b => b.id === C.bandOf(S.filter))?.label || C.lt("", "")), others = C.filterActiveCount(S.filter) - 1;
-      return st("➤", L_("Nothing within this distance", "呢個距離內冇車位"), L_(`No car park ${lbl.toLowerCase()}${others > 0 ? ` matches your other ${others === 1 ? "filter" : `${others} filters`}` : ""}. Pick a wider distance.`, `${lbl}冇${others > 0 ? `符合另外 ${others} 個篩選嘅` : ""}停車場，請揀遠一點。`), L_("Any distance", "不限距離"), "clearBand"); }
-    case "noCompatible": return st("🚐", L_("Nothing compatible nearby", "附近冇啱你車嘅車位"), L_("No car park here confirms it fits your vehicle. Show all and check the height yourself?", "附近冇停車場確認啱你架車，可以顯示全部再自己核對限高。"), L_("Show all", "顯示全部"), "resetFilters");
-    default: { const n = C.filterActiveCount(S.filter); return st("⚙︎", L_("No car parks match", "冇符合嘅停車場"), n ? L_(`${n} filters are on. Loosen them or widen the distance.`, `開咗 ${n} 個篩選，試下放寬或者加大範圍。`) : L_("Nothing within range. Try a destination.", "範圍內冇車位，試下搜尋目的地。"), n ? L_("Clear filters", "清除篩選") : null, "resetFilters"); }
+      return st("navigate", L_("Nothing within this distance", "呢個距離內冇車位"), L_(`No car park ${lbl.toLowerCase()}${others > 0 ? ` matches your other ${others === 1 ? "filter" : `${others} filters`}` : ""}. Pick a wider distance.`, `${lbl}冇${others > 0 ? `符合另外 ${others} 個篩選嘅` : ""}停車場，請揀遠一點。`), L_("Any distance", "不限距離"), "clearBand"); }
+    case "noCompatible": return st("vehicle", L_("Nothing compatible nearby", "附近冇啱你車嘅車位"), L_("No car park here confirms it fits your vehicle. Show all and check the height yourself?", "附近冇停車場確認啱你架車，可以顯示全部再自己核對限高。"), L_("Show all", "顯示全部"), "resetFilters");
+    default: { const n = C.filterActiveCount(S.filter); return st("sliders", L_("No car parks match", "冇符合嘅停車場"), n ? L_(`${n} filters are on. Loosen them or widen the distance.`, `開咗 ${n} 個篩選，試下放寬或者加大範圍。`) : L_("Nothing within range. Try a destination.", "範圍內冇車位，試下搜尋目的地。"), n ? L_("Clear filters", "清除篩選") : null, "resetFilters"); }
   }
 }
 
@@ -1241,7 +1380,7 @@ function detailAvailabilityHTML(r) {
   if (!ev) return vehicles;
   const age = C.evAgeText(ev, S.now, S.lang);
   return vehicles + `<div data-ev-details>
-    <h4>⚡ ${esc(L_("EV parking", "電動車泊位"))} · ${esc(T_(C.VEHICLE_NAME[type]))}</h4>
+    <h4>${icon("evCharging", 16)} ${esc(L_("EV parking", "電動車泊位"))} · ${esc(T_(C.VEHICLE_NAME[type]))}</h4>
     <dl class="dl">
       <div><dt>${esc(L_("Listed bays", "列出泊位"))}</dt><dd data-ev-bays>${esc(ev.bays ?? L_("Not reported", "未有資料"))}</dd></div>
       <div><dt>${esc(L_("Vacant bays", "空置泊位"))}</dt><dd><b data-ev-free>${esc(ev.free ?? L_("Unknown", "不詳"))}</b>${age ? `<small data-ev-age class="fresh ${ev.fresh}"> · ${esc(age)}</small>` : ""}</dd></div>
@@ -1309,15 +1448,15 @@ function openDetail(id) {
   const adv = v ? C.sizeAdvice(v, S.lang) : null;
 
   $("sheet").innerHTML = `
-    <div class="sheet-head"><span class="grab"></span><button class="quiet" data-close>${esc(L_("Close", "關閉"))}</button><h2>${esc(T_(cp.name))}</h2><button class="quiet" data-share="${esc(id)}">⇪</button></div>
+    <div class="sheet-head"><span class="grab"></span><button class="quiet" data-close>${esc(L_("Close", "關閉"))}</button><h2>${esc(T_(cp.name))}</h2><button class="quiet" data-share="${esc(id)}" aria-label="${esc(L_("Share", "分享"))}">${icon("share", 21)}</button></div>
     <div class="card-top"><div class="card-name"><h1>${esc(T_(cp.name))}</h1>${other(cp.name)}<p class="sub">${esc(T_(cp.address))}</p>${other(cp.address)}
-      <div class="meta"><span data-detail-freshness>${freshHTML(r)}</span>${r.dist != null ? `<span>➤ ${esc(C.fmtDist(r.dist, S.lang))} · ${esc(L_("straight line", "直線"))}</span>` : ""}</div></div><div data-detail-badge>${badge(r, true)}</div></div>
+      <div class="meta"><span data-detail-freshness>${freshHTML(r)}</span>${r.dist != null ? `<span>${icon("navigate", 13)} ${esc(C.fmtDist(r.dist, S.lang))} · ${esc(L_("straight line", "直線"))}</span>` : ""}</div></div><div data-detail-badge>${badge(r, true)}</div></div>
     <div style="height:12px"></div>
-    <button class="primary" data-nav="${esc(id)}">➤ ${esc(navLabel(cp))}</button>
-    <div class="row2" style="margin-top:8px"><button class="secondary" data-fav="${esc(id)}" aria-pressed="${fav}">${fav ? "★ " + esc(L_("Saved", "已儲存")) : "☆ " + esc(L_("Save", "儲存"))}</button><button class="secondary" data-park="${esc(id)}">Ⓟ ${esc(L_("I parked here", "我泊咗喺度"))}</button></div>
-    <p style="text-align:center;margin:10px 0 0"><button data-report="${esc(id)}" style="color:var(--accent);font-weight:600;min-height:40px">⚑ ${esc(L_("Report an issue", "報告問題"))}</button></p>
+    <button class="primary" data-nav="${esc(id)}">${icon("navigate", 19)} ${esc(navLabel(cp))}</button>
+    <div class="row2" style="margin-top:8px"><button class="secondary" data-fav="${esc(id)}" aria-pressed="${fav}">${icon("star", 18)} ${esc(fav ? L_("Saved", "已儲存") : L_("Save", "儲存"))}</button><button class="secondary" data-park="${esc(id)}">${icon("parking", 18)} ${esc(L_("I parked here", "我泊咗喺度"))}</button></div>
+    <p style="text-align:center;margin:10px 0 0"><button data-report="${esc(id)}" style="color:var(--accent);font-weight:600;min-height:40px">${icon("flag", 16)} ${esc(L_("Report an issue", "報告問題"))}</button></p>
     <div data-detail-alternatives>${detailAlternativesHTML(r)}</div>
-    <div class="section"><h3>🚗 ${esc(L_("Availability by vehicle", "各類車位空置"))}</h3>
+    <div class="section"><h3>${icon("vehicle", 18)} ${esc(L_("Availability by vehicle", "各類車位空置"))}</h3>
       ${C.isInfoOnly(cp) ? `<p class="note">${esc(L_("This operator does not publish live availability. The location and facts here come from OpenStreetMap and the operator's own page; check signage on arrival.", "呢個營運商冇公開即時空位。位置同資料來自 OpenStreetMap 及營運商網頁，到場請留意指示牌。"))}</p>${cp.infoNote ? `<p class="note">${esc(T_(cp.infoNote))}</p>` : ""}` : ""}
       ${cp.kind === "onStreetMeter" ? `<p class="note">${esc(L_(`${cp.bayCount} metered bays along this section. The count is bays whose sensor reports vacant; pay at the meter or by the HKeMeter app.`, `呢段路共 ${cp.bayCount} 個咪錶位。數字係感應器報「吉」嘅泊位數，可喺咪錶或 HKeMeter app 付款。`))}</p>` : ""}
       <div data-detail-availability>${detailAvailabilityHTML(r)}</div>
@@ -1326,26 +1465,26 @@ function openDetail(id) {
       // Only car parks the hourly history records (those with a live feed) get the section.
       if (!v && !(S.patterns.ids.length ? S.patterns.ids.includes(id) : !C.isInfoOnly(cp))) return "";
       const later = v ? C.betterLater(p, patLater(id), S.lang) : null;
-      return `<div class="section"><h3>📈 ${esc(L_("Typical day", "平時嘅一日"))}</h3>
+      return `<div class="section"><h3>${icon("chart", 18)} ${esc(L_("Typical day", "平時嘅一日"))}</h3>
         ${v ? `<p class="hist-line ${esc(v.kind)}">${esc(C.patternText(p, S.lang))}</p>` : ""}
-        ${later ? `<p class="hist-later">↻ ${esc(later)}</p>` : ""}
+        ${later ? `<p class="hist-later">${icon("history", 15)} ${esc(later)}</p>` : ""}
         <div id="daychart">${dayChartHTML(id)}</div>
         <p class="note">${esc(L_(`From readings taken over the past weeks. A guide, not a promise — the live count above is what is true now.`, `根據過往幾星期嘅紀錄。只係參考，唔係保證，上面嘅即時數字先係現況。`))}</p></div>`; })()}
-    <div class="section"><h3>↕ ${esc(L_("Will my vehicle fit?", "我架車入唔入到？"))}</h3>
+    <div class="section"><h3>${icon("heightFits", 18)} ${esc(L_("Will my vehicle fit?", "我架車入唔入到？"))}</h3>
       ${v ? `<div style="display:flex;justify-content:space-between;gap:10px"><b>${esc(v.nickname)}</b><span style="color:var(--ink-soft)">${esc(C.dimensionsText(v) || "")}</span></div><p class="fit ${r.fit.kind}">${esc(C.fitText(r.fit, S.lang))}</p>
         ${r.fit.kind === "doesNotFit" ? `<p class="note" style="color:var(--full)">${esc(L_("Do not enter. The posted clearance is lower than your vehicle.", "唔好入。標示限高低過你架車。"))}</p>` : ""}
         ${r.fit.kind === "notConfirmed" ? `<p class="note">${esc(v.heightMetres ? L_("The feed does not confirm a height for this car park. Check the sign at the entrance.", "資料未有確認限高，請留意入口標示。") : L_("Add your vehicle height in Vehicle to check.", "喺「車輛」加入車高就可以核對。"))}</p>` : ""}
-        ${adv ? `<p class="advice ${adv.level}">📏 ${esc(adv.text)}</p>` : ""}
+        ${adv ? `<p class="advice ${adv.level}">${icon("heightFits", 16)} ${esc(adv.text)}</p>` : ""}
         ${r.supports === false ? `<p class="note" style="color:var(--warn)">${esc(L_("No spaces listed for this vehicle type.", "未列出呢類車嘅車位。"))}</p>` : ""}`
         : `<p class="note">${esc(L_("Add a vehicle profile to check height and spaces for your vehicle type.", "加入車輛資料就可以核對限高同車位類別。"))}</p><p>${esc(C.heightText(cp.height, S.lang))}</p>`}
     </div>
-    <div class="section"><h3>⤵ ${esc(L_("Entrance", "入口"))}</h3>${entranceDetailsHTML(cp)}<div class="minimap" id="minimap"></div>
+    <div class="section"><h3>${icon("pin", 18)} ${esc(L_("Entrance", "入口"))}</h3>${entranceDetailsHTML(cp)}<div class="minimap" id="minimap"></div>
     </div>
-    <div class="section"><h3>ⓘ ${esc(L_("Details", "詳細"))}</h3><dl class="dl">${facts.map(([k, val, html]) => `<div><dt>${esc(k)}</dt><dd>${html ? val : esc(val)}</dd></div>`).join("")}</dl>
+    <div class="section"><h3>${icon("info", 18)} ${esc(L_("Details", "詳細"))}</h3><dl class="dl">${facts.map(([k, val, html]) => `<div><dt>${esc(k)}</dt><dd>${html ? val : esc(val)}</dd></div>`).join("")}</dl>
       ${cp.photoURL ? `<img src="${esc(cp.photoURL)}" alt="" loading="lazy" style="width:100%;height:140px;object-fit:cover;border-radius:10px;margin-top:10px">` : ""}</div>
-    <div class="section"><h3>$ ${esc(L_("Fees", "收費"))}</h3><div data-detail-trip>${detailTripHTML(cp)}</div>${stayTableHTML(cp)}${feesHTML(fee)}<p class="note">${esc(L_("Fees vary and change. Confirm at the entrance before parking.", "收費或有變動，泊車前請以入口標示為準。"))}</p></div>
-    <div class="section"><h3>✓ ${esc(L_("Data sources", "資料來源"))}</h3>${cp.sources.map(s => `<p class="note">${C.providesLive(s) ? "●" : "📄"} ${esc(T_(C.SOURCE_ATTRIBUTION[s] || C.lt(s, s)))}</p>`).join("")}
-      ${cp.factsProvenance ? `<p class="note">${esc(L_("Height, fees and hours as published by ", "限高、收費及時間由 "))}${esc(T_(cp.factsProvenance.publisher))}${cp.factsProvenance.checkedOn ? esc(L_(`, checked ${cp.factsProvenance.checkedOn}`, `公佈，核對日期 ${cp.factsProvenance.checkedOn}`)) : ""}${C.factsStale(cp.factsProvenance.checkedOn, S.now) ? `<span style="color:var(--warn)"> ⚠ ${esc(L_("checked over 6 months ago, verify on site", "核對已超過六個月，請以現場為準"))}</span>` : ""}${cp.factsProvenance.sourceURL ? ` · <a href="${esc(cp.factsProvenance.sourceURL)}" target="_blank" rel="noopener">${esc(new URL(cp.factsProvenance.sourceURL).hostname)}</a>` : ""}</p>` : ""}
+    <div class="section"><h3>${icon("fee", 18)} ${esc(L_("Fees", "收費"))}</h3><div data-detail-trip>${detailTripHTML(cp)}</div>${stayTableHTML(cp)}${feesHTML(fee)}<p class="note">${esc(L_("Fees vary and change. Confirm at the entrance before parking.", "收費或有變動，泊車前請以入口標示為準。"))}</p></div>
+    <div class="section"><h3>${icon("check", 18)} ${esc(L_("Data sources", "資料來源"))}</h3>${cp.sources.map(s => `<p class="note">${icon(C.providesLive(s) ? "activity" : "document", 15)} ${esc(T_(C.SOURCE_ATTRIBUTION[s] || C.lt(s, s)))}</p>`).join("")}
+      ${cp.factsProvenance ? `<p class="note">${esc(L_("Height, fees and hours as published by ", "限高、收費及時間由 "))}${esc(T_(cp.factsProvenance.publisher))}${cp.factsProvenance.checkedOn ? esc(L_(`, checked ${cp.factsProvenance.checkedOn}`, `公佈，核對日期 ${cp.factsProvenance.checkedOn}`)) : ""}${C.factsStale(cp.factsProvenance.checkedOn, S.now) ? `<span style="color:var(--warn)"> ${icon("warning", 15)} ${esc(L_("checked over 6 months ago, verify on site", "核對已超過六個月，請以現場為準"))}</span>` : ""}${cp.factsProvenance.sourceURL ? ` · <a href="${esc(cp.factsProvenance.sourceURL)}" target="_blank" rel="noopener">${esc(new URL(cp.factsProvenance.sourceURL).hostname)}</a>` : ""}</p>` : ""}
       ${cp.isEnriched ? `<p class="note">${esc(L_("Live availability, fees and facilities are operator-provided through the government feed.", "空位、收費同設施由營運商經政府平台提供。"))}</p>` : ""}</div>`;
   $("sheet").hidden = false; requestAnimationFrame(() => { $("sheet").classList.add("on"); $("scrim").classList.add("on"); }); focusSheet();
   $("sheet").scrollTop = 0;
@@ -1375,7 +1514,7 @@ function feesHTML(fee) {
   const kind = { dayPark: L_("Day parking", "日泊"), nightPark: L_("Night parking", "夜泊"), twentyFourHours: L_("24-hour", "24 小時"), monthly: L_("Monthly", "月租"), other: L_("Flat rate", "定額") };
   let h = fee.hourly.map(r => `<div class="dl"><div><dt>${esc(C.windowText(r.window, S.lang))}<br><small>${esc(C.weekdaysText(r.window, S.lang))}</small></dt><dd style="text-align:right"><b>$${r.price}${r.unitMinutes === 30 ? L_("/30 min", "/半小時") : L_("/hr", "/小時")}${r.isEstimate ? L_(" est.", "（估計）") : ""}</b>${r.remark ? `<br><small style="color:var(--ink-soft)">${esc(r.remark)}</small>` : ""}</dd></div></div>`).join("");
   h += fee.flat.map(r => `<div class="dl"><div><dt>${esc(kind[r.kind] || r.kind)}${r.window ? `<br><small>${esc(C.windowText(r.window, S.lang))}</small>` : ""}</dt><dd style="text-align:right"><b>$${r.price}</b></dd></div></div>`).join("");
-  h += fee.privileges.map(p => `<p class="note">🎁 ${esc(p)}</p>`).join("");
+  h += fee.privileges.map(p => `<p class="note">${icon("tag", 16)} ${esc(p)}</p>`).join("");
   if (fee.note) h += `<p class="details-text" style="font-size:14px">${esc(fee.note)}</p>`;
   return h;
 }
@@ -1590,7 +1729,7 @@ function checkWatches() {
 // ------------------------------------------------------ MTR transfers ----
 function stationPanelHTML() {
   const station = activeStation();
-  if (!station) return `<button class="secondary" id="open-stations">🚆 ${esc(L_("Park near an MTR station", "港鐵站附近泊車轉乘"))}</button>`;
+  if (!station) return "";
   const options = stationParking(S.ranked, planningFilter());
   const listed = station.carParkId && S.ranked.find(r =>
     r.id === station.carParkId || r.cp.altIds?.includes(station.carParkId));
@@ -1614,7 +1753,7 @@ function stationPanelHTML() {
     : `<a target="_blank" rel="noopener noreferrer" href="https://api.data.gov.hk/v1/carpark-info-vacancy?data=info&amp;lang=${S.lang === "en" ? "en_US" : "zh_TW"}&amp;carparkIds=${station.carParkId}">${esc(L_("Transport Department station car park record", "運輸署車站停車場紀錄"))}</a>`;
   return `<section id="station-panel" class="section" aria-labelledby="station-title">
     <div class="station-links"><h2 id="station-title">${esc(L_("Park & Ride", "港鐵泊車轉乘"))}</h2>
-      <button class="quiet" id="open-stations">${esc(L_("Change station", "轉車站"))}</button></div>
+    </div>
     <p class="note">${esc(L_("Current reports within 1 km of the station. Approximate straight-line distances. Check pedestrian access and exits.", "車站 1 公里內嘅最新車位資料。直線距離只供參考，請確認行人通道同車站出入口。"))}</p>
     ${unavailable ? `<p class="note">${esc(T_(listed.cp.name))} · ${esc(T_(C.LEVEL_LABEL[listed.level]))}</p>` : ""}
     ${options.length ? options.map(row).join("") : `<p role="status">${esc(L_("No matching car parks with confirmed spaces nearby.", "附近冇符合篩選條件嘅已確認空位。"))}</p>`}
@@ -1679,18 +1818,18 @@ function closeSearch() {
 }
 function renderSearchList() {
   const { q, landmarks, places, status } = search;
-  const list = $("q-list"); if (!list) return; const opt = (ic, title, sub, data) => `<button class="opt" ${data}><span class="ic">${ic}</span><span class="txt">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</span></button>`;
+  const list = $("q-list"); if (!list) return; const opt = (ic, title, sub, data) => `<button class="opt" ${data}><span class="ic">${icon(ic, 20)}</span><span class="txt">${esc(title)}${sub ? `<small>${esc(sub)}</small>` : ""}</span></button>`;
   let h = "";
   if (searchMode === "station") {
     h += `<h2 class="sect">${esc(L_(`Choose a station · ${STATIONS.length} in this pilot`, `選擇港鐵站 · 試行涵蓋 ${STATIONS.length} 個車站`))}</h2>`;
     if (!landmarks.length) h += `<p role="status">${esc(L_("No match. Clear the search to see the supported stations.", "未有相符車站。清除搜尋字眼即可查看支援嘅車站。"))}</p>`;
-    landmarks.forEach((m, i) => { h += opt("🚆", m.title, m.subtitle, `data-pick="landmark:${i}"`); });
+    landmarks.forEach((m, i) => { h += opt("train", m.title, m.subtitle, `data-pick="landmark:${i}"`); });
   } else if (!q.trim()) {
-    h += opt("➤", L_("Current location", "而家位置"), "", `data-pick="current"`);
-    for (const p of S.places) h += opt(p.role === "home" ? "🏠" : p.role === "work" ? "💼" : "★", p.label, "", `data-pick="place:${esc(p.id)}"`);
-    if (S.searches.length) { h += `<div class="sect"><span>${esc(L_("Recent", "最近"))}</span></div>`; for (const s of S.searches) h += opt("⟲", s.title, s.subtitle, `data-pick="search:${esc(s.key)}"`); }
+    h += opt("locate", L_("Current location", "而家位置"), "", `data-pick="current"`);
+    for (const p of S.places) h += opt(p.role === "home" ? "home" : p.role === "work" ? "work" : "star", p.label, "", `data-pick="place:${esc(p.id)}"`);
+    if (S.searches.length) { h += `<div class="sect"><span>${esc(L_("Recent", "最近"))}</span></div>`; for (const s of S.searches) h += opt("history", s.title, s.subtitle, `data-pick="search:${esc(s.key)}"`); }
     h += `<div class="sect"><span>${esc(L_("Browse by district", "按地區瀏覽"))}</span></div>`;
-    for (const [rid, rn] of Object.entries(C.REGIONS)) h += `<details><summary style="min-height:44px;display:flex;align-items:center;font-weight:600">${esc(T_(rn))}</summary>${C.DISTRICTS.filter(d => d.region === rid).map(d => opt("▢", T_(d.name), "", `data-pick="district:${d.id}"`)).join("")}</details>`;
+    for (const [rid, rn] of Object.entries(C.REGIONS)) h += `<details><summary style="min-height:44px;display:flex;align-items:center;font-weight:600">${esc(T_(rn))}</summary>${C.DISTRICTS.filter(d => d.region === rid).map(d => opt("map", T_(d.name), "", `data-pick="district:${d.id}"`)).join("")}</details>`;
   } else {
     const hint = msg => `<p role="status" class="note">${esc(msg)}</p>`;
     if (!S.online) h += hint(L_("Offline. Showing matches on this device.", "離線中，只顯示本機結果。"));
@@ -1708,14 +1847,14 @@ function renderSearchList() {
     if (places.length) {
       const source = status === "osm" ? '<a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">© OpenStreetMap contributors · ODbL</a>' : esc(L_("Hong Kong addresses", "香港地址"));
       h += `<div class="sect"><span>${source}</span></div>`;
-      places.forEach((m, i) => { h += opt("📍", m.title, m.subtitle, `data-pick="maps:${i}"`); });
+      places.forEach((m, i) => { h += opt("pin", m.title, m.subtitle, `data-pick="maps:${i}"`); });
     }
     if (landmarks.length) {
       h += `<div class="sect"><span>${esc(L_("Landmarks · approximate", "地標 · 大約位置"))}</span></div>`;
-      landmarks.forEach((m, i) => { h += opt(m.kind === "station" ? "🚆" : "📍", m.title, m.subtitle, `data-pick="landmark:${i}"`); });
+      landmarks.forEach((m, i) => { h += opt(m.kind === "station" ? "train" : "pin", m.title, m.subtitle, `data-pick="landmark:${i}"`); });
     }
-    const ds = C.districtsMatching(q); if (ds.length) { h += `<div class="sect"><span>${esc(L_("Districts", "地區"))}</span></div>`; for (const d of ds) h += opt("▢", T_(d.name), T_(C.REGIONS[d.region]), `data-pick="district:${d.id}"`); }
-    const cps = C.searchCarParks(q, S.carparks, 6); if (cps.length) { h += `<div class="sect"><span>${esc(L_("Car parks", "停車場"))}</span></div>`; for (const x of cps) h += opt("Ⓟ", T_(x.cp.name), T_(x.cp.address), `data-pick="cp:${esc(x.cp.id)}"`); }
+    const ds = C.districtsMatching(q); if (ds.length) { h += `<div class="sect"><span>${esc(L_("Districts", "地區"))}</span></div>`; for (const d of ds) h += opt("map", T_(d.name), T_(C.REGIONS[d.region]), `data-pick="district:${d.id}"`); }
+    const cps = C.searchCarParks(q, S.carparks, 6); if (cps.length) { h += `<div class="sect"><span>${esc(L_("Car parks", "停車場"))}</span></div>`; for (const x of cps) h += opt("parking", T_(x.cp.name), T_(x.cp.address), `data-pick="cp:${esc(x.cp.id)}"`); }
     if (!ds.length && !cps.length && !landmarks.length && status === "idle") h += hint(L_("No local matches. Try a street, mall or district name.", "本機未有結果，試下街名、商場或者地區。"));
   }
   list.innerHTML = h;
@@ -1810,6 +1949,7 @@ function pickSearch(v) {
 }
 
 // --------------------------------------------------------------- map -----
+const LEVEL_ICON = { available: "✓", limited: "!", full: "✕", unknown: "?" };
 let map = null, markerLayer = null, meLayer = null, mapSpan = 0.03, mapCentred = false;
 function ensureMap() {
   if (map) {
@@ -1854,8 +1994,9 @@ function clusterize(items, span) {
 }
 function renderMap() {
   ensureMap();
-  $("map-top").innerHTML = `<button class="searchbox" id="map-search"><span aria-hidden="true">🔍</span><span class="${S.origin.type === "place" ? "val" : "ph"}">${esc(S.origin.type === "place" ? originLabel() : L_("Search destination", "搜尋目的地"))}</span><span class="loc" data-tab="find" role="button" aria-label="${esc(L_("Show list", "顯示清單"))}">☰</span></button>
-    ${filtersHTML(false)}
+  $("map-top").innerHTML = `<div class="destination"><button class="searchbox" id="map-search">${icon("search", 19)}<span class="${S.origin.type === "place" ? "val" : "ph"}">${esc(S.origin.type === "place" ? originLabel() : L_("Search destination", "搜尋目的地"))}</span></button>
+    <button data-tab="find" aria-label="${esc(L_("Show list", "顯示清單"))}">${icon("list")}</button></div>
+    ${filterBar()}
     <div class="status">${vacancyStatusHTML()}<span data-count></span></div>`;
   $("map-here").textContent = L_("Search this area", "喺呢區搵位");
   setTimeout(() => { map.invalidateSize(); const o = originPoint(); if (o && !mapCentred) mapCentreOn(o, 16); paintMarkers(); }, 50);
@@ -1865,8 +2006,8 @@ function renderMap() {
 function parkedSessionHTML(s) {
   const time = ms => new Date(ms).toLocaleTimeString(S.lang === "en" ? "en-HK" : "zh-HK", { hour: "2-digit", minute: "2-digit", timeZone: "Asia/Hong_Kong" });
   const details = [[L_("Floor / zone", "樓層／區域"), s.floor], [L_("Bay", "車位"), s.bay], [L_("Entrance", "入口"), s.entrance]];
-  return `<div class="card"><div class="sect" style="margin-top:0"><span class="accent">Ⓟ ${esc(L_("Parked now", "而家泊咗"))}</span></div><h2 style="margin:0 0 4px">${esc(T_(s.name))}</h2>
-    <p class="note">${esc(L_("Since", "由"))} ${time(s.startedAt)}${s.reminderAt ? " · 🔔 " + time(s.reminderAt) : ""}</p>
+  return `<div class="card"><div class="sect" style="margin-top:0"><span class="accent">${icon("parking", 18)} ${esc(L_("Parked now", "而家泊咗"))}</span></div><h2 style="margin:0 0 4px">${esc(T_(s.name))}</h2>
+    <p class="note">${esc(L_("Since", "由"))} ${time(s.startedAt)}${s.reminderAt ? ` · ${icon("bell", 15)} ${time(s.reminderAt)}` : ""}</p>
     <div class="parking-summary">
       <div><span>${esc(L_("Elapsed", "已停泊"))}</span><b class="timer" id="timer"></b></div>
       <div><span>${esc(L_("Estimated cost", "估計收費"))}</span><b id="parking-cost"></b></div>
@@ -1879,7 +2020,7 @@ function parkedSessionHTML(s) {
       <button class="secondary" data-act="editSession">${esc(L_("Edit spot & photo", "修改位置及相片"))}</button>
       ${s.hasPhoto ? `<button class="secondary" data-act="removePhoto">${esc(L_("Remove photo", "移除相片"))}</button>` : ""}
     </div>
-    <div class="row2" style="margin-top:8px"><a class="primary" href="https://maps.apple.com/?daddr=${esc(s.lat)},${esc(s.lng)}&dirflg=w" target="_blank" rel="noopener">🚶 ${esc(L_("Walk to car", "行返車位"))}</a><button class="secondary" data-act="endSession">■ ${esc(L_("End", "結束"))}</button></div>
+    <div class="row2" style="margin-top:8px"><a class="primary" href="https://maps.apple.com/?daddr=${esc(s.lat)},${esc(s.lng)}&dirflg=w" target="_blank" rel="noopener">${icon("walk", 18)} ${esc(L_("Walk to car", "行返車位"))}</a><button class="secondary" data-act="endSession">${icon("stop", 16)} ${esc(L_("End", "結束"))}</button></div>
     <p style="margin:8px 0 0"><button data-cp="${esc(s.id)}" style="color:var(--accent);font-weight:600;min-height:40px">${esc(L_("Car park details", "停車場詳情"))}</button></p></div>`;
 }
 
@@ -1927,30 +2068,30 @@ function renderSaved() {
   const el = $("panel-saved"); let h = `<h1>${esc(L_("Saved", "已儲存"))}</h1>`;
   if (S.session) {
     h += parkedSessionHTML(S.session);
-  } else if (S.lastSession) h += `<div class="sect"><span>${esc(L_("Last parked", "上次泊車"))}</span></div><button class="list-item" data-cp="${esc(S.lastSession.id)}"><span>Ⓟ</span><span class="txt">${esc(T_(S.lastSession.name))}<small>${new Date(S.lastSession.startedAt).toLocaleString(S.lang === "en" ? "en-HK" : "zh-HK")}</small></span></button>`;
+  } else if (S.lastSession) h += `<div class="sect"><span>${esc(L_("Last parked", "上次泊車"))}</span></div><button class="list-item" data-cp="${esc(S.lastSession.id)}"><span>${icon("parking", 18)}</span><span class="txt">${esc(T_(S.lastSession.name))}<small>${new Date(S.lastSession.startedAt).toLocaleString(S.lang === "en" ? "en-HK" : "zh-HK")}</small></span></button>`;
   h += storageTip();
   const often = Object.entries(S.visits).map(([id, v]) => ({ id, ...v })).sort((a, b) => (b.n - a.n) || (b.lastAt - a.lastAt)).slice(0, 5);
   if (often.length) {
-    h += `<div class="sect"><span>Ⓟ ${esc(L_("Where you park", "你常泊嘅地方"))}</span></div>`;
+    h += `<div class="sect"><span>${icon("parking", 18)} ${esc(L_("Where you park", "你常泊嘅地方"))}</span></div>`;
     for (const o of often) { const r = rec(o.id), nm = r ? T_(r.cp.name) : (S.recents.find(x => x.id === o.id) ? T_(S.recents.find(x => x.id === o.id).name) : o.id);
-      h += `<button class="list-item" data-cp="${esc(o.id)}"><span>Ⓟ</span><span class="txt">${esc(nm)}<small>${esc(L_(`${o.n} time${o.n > 1 ? "s" : ""}`, `${o.n} 次`))}${o.lastAt ? " · " + esc(L_("last", "上次")) + " " + new Date(o.lastAt).toLocaleDateString(S.lang === "en" ? "en-HK" : "zh-HK") : ""}</small></span>${r ? badge(r) : ""}</button>`; }
+      h += `<button class="list-item" data-cp="${esc(o.id)}"><span>${icon("parking", 18)}</span><span class="txt">${esc(nm)}<small>${esc(L_(`${o.n} time${o.n > 1 ? "s" : ""}`, `${o.n} 次`))}${o.lastAt ? " · " + esc(L_("last", "上次")) + " " + new Date(o.lastAt).toLocaleDateString(S.lang === "en" ? "en-HK" : "zh-HK") : ""}</small></span>${r ? badge(r) : ""}</button>`; }
   }
-  h += `<div class="sect"><span>★ ${esc(L_("Favourite car parks", "常用停車場"))}</span></div>`;
+  h += `<div class="sect"><span>${icon("star", 18)} ${esc(L_("Favourite car parks", "常用停車場"))}</span></div>`;
   const favs = [...S.favs].sort((a, b) => (b.pinned - a.pinned) || (b.at - a.at));
   if (!favs.length) h += `<p class="note">${esc(L_("Tap the star on any car park to keep it here.", "喺任何停車場撳星星就會存喺度。"))}</p>`;
   for (const f of favs) { const r = rec(f.id);
-    h += `<div class="list-item"><button class="txt" data-cp="${esc(f.id)}" style="text-align:left">${f.pinned ? "📌 " : ""}${esc(T_(f.name))}<small>${r ? esc((r.dist != null ? C.fmtDist(r.dist, S.lang) + " · " : "") + C.freshnessText(r.fresh, r.reading?.updatedAt, S.now, S.lang)) : esc(L_("Not in the current feed", "目前資料未有此停車場"))}${f.watch ? " · 🔔" : ""}</small></button>${r ? badge(r) : ""}
-      <div class="act"><button data-pin="${esc(f.id)}" aria-label="${esc(L_("Pin", "置頂"))}" aria-pressed="${f.pinned}">📌</button><button data-watch="${esc(f.id)}" aria-label="${esc(L_("Alert when spaces free up", "有位時提醒"))}" aria-pressed="${f.watch}">🔔</button><button data-unfav="${esc(f.id)}" aria-label="${esc(L_("Remove", "移除"))}">✕</button></div></div>`; }
-  h += `<div class="sect"><span>⟲ ${esc(L_("Recent car parks", "最近去過"))}</span></div>`;
+    h += `<div class="list-item"><button class="txt" data-cp="${esc(f.id)}" style="text-align:left">${f.pinned ? icon("tack", 15) + " " : ""}${esc(T_(f.name))}<small>${r ? esc((r.dist != null ? C.fmtDist(r.dist, S.lang) + " · " : "") + C.freshnessText(r.fresh, r.reading?.updatedAt, S.now, S.lang)) : esc(L_("Not in the current feed", "目前資料未有此停車場"))}${f.watch ? " · " + icon("bell", 14) : ""}</small></button>${r ? badge(r) : ""}
+      <div class="act"><button data-pin="${esc(f.id)}" aria-label="${esc(L_("Pin", "置頂"))}" aria-pressed="${f.pinned}">${icon("tack", 18)}</button><button data-watch="${esc(f.id)}" aria-label="${esc(L_("Alert when spaces free up", "有位時提醒"))}" aria-pressed="${f.watch}">${icon("bell", 18)}</button><button data-unfav="${esc(f.id)}" aria-label="${esc(L_("Remove", "移除"))}">${icon("close", 18)}</button></div></div>`; }
+  h += `<div class="sect"><span>${icon("history", 18)} ${esc(L_("Recent car parks", "最近去過"))}</span></div>`;
   if (!S.recents.length) h += `<p class="note">${esc(L_("Car parks you navigate to appear here.", "你導航過嘅停車場會顯示喺度。"))}</p>`;
-  for (const x of S.recents.slice(0, 10)) h += `<button class="list-item" data-cp="${esc(x.id)}"><span>⟲</span><span class="txt">${esc(T_(x.name))}<small>${new Date(x.at).toLocaleString(S.lang === "en" ? "en-HK" : "zh-HK")}</small></span></button>`;
-  h += `<div class="sect"><span>📍 ${esc(L_("Saved places", "已儲存地點"))}</span></div>`;
+  for (const x of S.recents.slice(0, 10)) h += `<button class="list-item" data-cp="${esc(x.id)}"><span>${icon("history", 18)}</span><span class="txt">${esc(T_(x.name))}<small>${new Date(x.at).toLocaleString(S.lang === "en" ? "en-HK" : "zh-HK")}</small></span></button>`;
+  h += `<div class="sect"><span>${icon("pin", 18)} ${esc(L_("Saved places", "已儲存地點"))}</span></div>`;
   for (const role of ["home", "work"]) { const p = S.places.find(x => x.role === role);
-    h += p ? `<div class="list-item"><button class="txt" data-goplace="${esc(p.id)}" style="text-align:left">${role === "home" ? "🏠" : "💼"} ${esc(p.label)}</button><div class="act"><button data-delplace="${esc(p.id)}" aria-label="${esc(L_("Delete", "刪除"))}">✕</button></div></div>`
-             : `<button class="list-item" data-addplace="${role}"><span>＋</span><span class="txt">${esc(role === "home" ? L_("Add Home", "加入屋企") : L_("Add Work", "加入公司"))}</span></button>`; }
-  for (const p of S.places.filter(x => x.role === "custom")) h += `<div class="list-item"><button class="txt" data-goplace="${esc(p.id)}" style="text-align:left">★ ${esc(p.label)}</button><div class="act"><button data-delplace="${esc(p.id)}" aria-label="${esc(L_("Delete", "刪除"))}">✕</button></div></div>`;
-  h += `<button class="list-item" data-addplace="custom"><span>＋</span><span class="txt">${esc(L_("Add another place", "加入其他地點"))}</span></button>`;
-  if (S.searches.length) { h += `<div class="sect"><span>🔍 ${esc(L_("Recent searches", "最近搜尋"))}</span><small><button data-act="clearSearches" style="color:var(--accent)">${esc(L_("Clear", "清除"))}</button></small></div>`; for (const s of S.searches) h += `<button class="list-item" data-gosearch="${esc(s.key)}"><span>🔍</span><span class="txt">${esc(s.title)}<small>${esc(s.subtitle)}</small></span></button>`; }
+    h += p ? `<div class="list-item"><button class="txt" data-goplace="${esc(p.id)}" style="text-align:left">${icon(role === "home" ? "home" : "work", 18)} ${esc(p.label)}</button><div class="act"><button data-delplace="${esc(p.id)}" aria-label="${esc(L_("Delete", "刪除"))}">${icon("close", 18)}</button></div></div>`
+             : `<button class="list-item" data-addplace="${role}"><span>${icon("plus", 18)}</span><span class="txt">${esc(role === "home" ? L_("Add Home", "加入屋企") : L_("Add Work", "加入公司"))}</span></button>`; }
+  for (const p of S.places.filter(x => x.role === "custom")) h += `<div class="list-item"><button class="txt" data-goplace="${esc(p.id)}" style="text-align:left">${icon("star", 18)} ${esc(p.label)}</button><div class="act"><button data-delplace="${esc(p.id)}" aria-label="${esc(L_("Delete", "刪除"))}">${icon("close", 18)}</button></div></div>`;
+  h += `<button class="list-item" data-addplace="custom"><span>${icon("plus", 18)}</span><span class="txt">${esc(L_("Add another place", "加入其他地點"))}</span></button>`;
+  if (S.searches.length) { h += `<div class="sect"><span>${icon("search", 18)} ${esc(L_("Recent searches", "最近搜尋"))}</span><small><button data-act="clearSearches" style="color:var(--accent)">${esc(L_("Clear", "清除"))}</button></small></div>`; for (const s of S.searches) h += `<button class="list-item" data-gosearch="${esc(s.key)}"><span>${icon("search", 18)}</span><span class="txt">${esc(s.title)}<small>${esc(s.subtitle)}</small></span></button>`; }
   el.innerHTML = h;
   clearInterval(tick);
   if (S.session) {
@@ -1963,11 +2104,11 @@ const fmtDur = (ms) => { const s = Math.floor(ms / 1000); return `${String(Math.
 // ----------------------------------------------------------- vehicle -----
 function renderVehicle() {
   const el = $("panel-vehicle"); let h = `<h1>${esc(L_("Vehicle", "車輛"))}</h1>` + storageTip();
-  if (!S.vehicles.length) h += `<div class="card"><h2 style="margin:0 0 6px;font-size:17px">${esc(L_("Add your vehicle", "加入你架車"))}</h2><p class="note">${esc(L_("Height and type are used to warn about low clearances and hide car parks with no spaces for your vehicle. Stored on this device only.", "車高同車種用嚟提醒限高，同隱藏冇你車種車位嘅停車場。只會存喺呢部機。"))}</p><button class="primary" data-act="addVehicle">＋ ${esc(L_("Add vehicle", "加入車輛"))}</button></div>`;
+  if (!S.vehicles.length) h += `<div class="card"><h2 style="margin:0 0 6px;font-size:17px">${esc(L_("Add your vehicle", "加入你架車"))}</h2><p class="note">${esc(L_("Height and type are used to warn about low clearances and hide car parks with no spaces for your vehicle. Stored on this device only.", "車高同車種用嚟提醒限高，同隱藏冇你車種車位嘅停車場。只會存喺呢部機。"))}</p><button class="primary" data-act="addVehicle">${icon("plus", 18)} ${esc(L_("Add vehicle", "加入車輛"))}</button></div>`;
   for (const v of S.vehicles) { const active = v.id === (vehicle()?.id);
     h += `<div class="list-item"><button class="txt" data-editveh="${esc(v.id)}" style="text-align:left"><b>${esc(v.nickname)}</b>${active ? ` <span style="color:var(--accent);font-size:12px;font-weight:600">${esc(L_("Active", "使用中"))}</span>` : ""}<small>${esc([T_(C.VEHICLE_NAME[v.type]), C.dimensionsText(v), v.needsEVCharging ? L_("EV", "電動車") : null, v.maxHourlyRateHKD ? L_(`≤ $${v.maxHourlyRateHKD}/hr`, `≤ $${v.maxHourlyRateHKD}/小時`) : null].filter(Boolean).join(" · "))}</small></button>
-      <div class="act">${active ? "" : `<button data-useveh="${esc(v.id)}">${esc(L_("Use", "使用"))}</button>`}<button data-delveh="${esc(v.id)}" aria-label="${esc(L_("Delete", "刪除"))}">✕</button></div></div>`; }
-  if (S.vehicles.length) h += `<button class="list-item" data-act="addVehicle"><span>＋</span><span class="txt">${esc(L_("Add another vehicle", "加入另一架車"))}</span></button>`;
+      <div class="act">${active ? "" : `<button data-useveh="${esc(v.id)}">${esc(L_("Use", "使用"))}</button>`}<button data-delveh="${esc(v.id)}" aria-label="${esc(L_("Delete", "刪除"))}">${icon("close", 18)}</button></div></div>`; }
+  if (S.vehicles.length) h += `<button class="list-item" data-act="addVehicle"><span>${icon("plus", 18)}</span><span class="txt">${esc(L_("Add another vehicle", "加入另一架車"))}</span></button>`;
   h += `<p class="note">${esc(L_("Car parks with missing height or fee data are never hidden automatically. They show as \"Not confirmed\" so you can decide. Length and width are compared with the standard Hong Kong bay (5.0 × 2.5 m).", "限高或收費資料缺失嘅停車場唔會自動隱藏，會顯示「未確認」由你決定。車長車闊會同香港標準車位（5.0 × 2.5 米）比較。"))}</p>`;
   el.innerHTML = h;
 }
@@ -2087,7 +2228,7 @@ function healthHTML() {
     const recent = S.online && feed.state === "updated" && Date.now() - (feed.sourceAt ?? feed.at) <= C.FRESH.live;
     return healthRow(title, feedStatusText(feed), recent ? "good" : "uncertain");
   };
-  return `<div class="health-title"><h2><svg aria-hidden="true" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>${esc(L_("App health", "應用程式狀態"))}</h2>
+  return `<div class="health-title"><h2>${icon("activity", 22)}${esc(L_("App health", "應用程式狀態"))}</h2>
       <button id="health-refresh" ${health.pending || S.busy ? "disabled" : ""}>${esc(health.pending || S.busy ? L_("Checking…", "檢查中…") : L_("Refresh", "更新"))}</button></div>
     ${liveRow("carparks", L_("Car parks", "停車場"))}${liveRow("meters", L_("Meters", "咪錶"))}
     <div class="health-history">
@@ -2103,8 +2244,8 @@ function renderMore() {
   loadHealth();
   el.innerHTML = `<div class="page-heading"><h1>${esc(L_("More", "更多"))}</h1><span class="build">${RELEASE} · ${esc(APP_VERSION)}</span></div>
     <section class="section" id="app-health" aria-live="polite">${healthHTML()}</section>
-    ${installed ? "" : `<div class="card"><h2 style="margin:0 0 6px;font-size:17px">📲 ${esc(L_("Add to your Home Screen", "加到主畫面"))}</h2><p class="note">${esc(/iPhone|iPad/.test(navigator.userAgent) ? L_("In Safari tap the Share button, then \"Add to Home Screen\". The app then opens full screen and works offline.", "喺 Safari 撳分享按鈕，再揀「加入主畫面」。之後會全屏開啟，離線亦可用。") : L_("In Chrome tap the menu, then \"Install app\" or \"Add to Home screen\".", "喺 Chrome 撳選單，再揀「安裝應用程式」或「加到主畫面」。"))}</p></div>`}
-    <div class="section"><h3>💬 ${esc(L_("Ask or report", "查詢或報告"))}</h3><p class="note">${esc(L_("Ask about any car park's fees, height limit, hours or spaces, or report wrong information. Works offline, on the data already here.", "查詢任何停車場嘅收費、限高、開放時間或空位，或者報告錯誤資料。離線都用得，用嘅係 app 內已有嘅資料。"))}</p><button class="primary" data-act="chat">💬 ${esc(L_("Open assistant", "開啟小助手"))}</button></div>
+    ${installed ? "" : `<div class="card"><h2 style="margin:0 0 6px;font-size:17px">${icon("phone", 19)} ${esc(L_("Add to your Home Screen", "加到主畫面"))}</h2><p class="note">${esc(/iPhone|iPad/.test(navigator.userAgent) ? L_("In Safari tap the Share button, then \"Add to Home Screen\". The app then opens full screen and works offline.", "喺 Safari 撳分享按鈕，再揀「加入主畫面」。之後會全屏開啟，離線亦可用。") : L_("In Chrome tap the menu, then \"Install app\" or \"Add to Home screen\".", "喺 Chrome 撳選單，再揀「安裝應用程式」或「加到主畫面」。"))}</p></div>`}
+    <div class="section"><h3>${icon("chat", 19)} ${esc(L_("Ask or report", "查詢或報告"))}</h3><p class="note">${esc(L_("Ask about any car park's fees, height limit, hours or spaces, or report wrong information. Works offline, on the data already here.", "查詢任何停車場嘅收費、限高、開放時間或空位，或者報告錯誤資料。離線都用得，用嘅係 app 內已有嘅資料。"))}</p><button class="primary" data-act="chat">${icon("chat", 19)} ${esc(L_("Open assistant", "開啟小助手"))}</button></div>
     <div class="section form"><div class="field"><label>${esc(L_("Language", "語言"))}</label><select id="m-lang"><option value="en" ${S.lang === "en" ? "selected" : ""}>English</option><option value="tc" ${S.lang === "tc" ? "selected" : ""}>繁體中文</option></select></div>
       <div class="field"><label>${esc(L_("Navigate with", "導航 app"))}</label><select id="m-nav"><option value="apple" ${S.navApp === "apple" ? "selected" : ""}>Apple Maps</option><option value="google" ${S.navApp === "google" ? "selected" : ""}>Google Maps</option><option value="waze" ${S.navApp === "waze" ? "selected" : ""}>Waze</option></select></div>
       <div class="field"><label>${esc(L_("Alert when a watched car park has spaces (while open)", "常用停車場有位時提醒（開啟時）"))}</label><button class="switch" role="switch" aria-checked="${S.alerts}" id="m-alerts"></button></div></div>
@@ -2118,11 +2259,11 @@ function renderMore() {
       <p class="note"><b>${esc(L_("Address search", "地址搜尋"))}</b><br>${esc(L_("Government Address Lookup Service (als.gov.hk), with OpenStreetMap Nominatim as fallback. Only Hong Kong results are accepted.", "政府地址查詢服務（als.gov.hk），OpenStreetMap Nominatim 作後備。只接受香港結果。"))}</p></div>
     <div class="section"><h3>${esc(L_("Privacy", "私隱"))}</h3><p class="note">${esc(L_("Location is used only while the app is open, only to show nearby car parks and distances, and is never uploaded. Favourites, vehicles, parking sessions and reports stay in this browser. The app talks to DATA.GOV.HK, OpenStreetMap tiles and Nominatim. No account, no analytics, no ads.", "定位只會喺 app 開啟時使用，用嚟顯示附近停車場同距離，唔會上傳。常用、車輛、泊車紀錄同報告只存喺呢個瀏覽器。本 app 只連接資料一線通、OpenStreetMap 地圖及 Nominatim。唔使登入、冇分析追蹤、冇廣告。"))}</p></div>
     <div class="section"><h3>${esc(L_("Known limitations", "已知限制"))}</h3><p class="note">${esc(L_("Live counts exist only where the operator publishes. Swire, Wharf and Hongkong Land malls do not; they are information only. Fees change; verify on site. Distances are straight-line. The parking reminder fires only while the app is open. Length and width warnings use the standard 5.0 × 2.5 m bay because no car park publishes bay sizes.", "即時空位只限有向平台提供資料嘅營運商；太古、九倉、置地商場冇提供，只作參考。收費會變，請以現場為準。距離為直線。泊車提醒只會喺 app 開啟時發出。車長車闊提示以標準 5.0 × 2.5 米車位為準。"))}</p></div>
-    <div class="section"><h3>💾 ${esc(L_("Backup & restore", "備份與還原"))}</h3><p class="note">${esc(L_("Favourites, vehicles and places live on this phone only. Copy a backup code to move them to another phone, or from Safari into the Home Screen app.", "常用、車輛同地點只存喺呢部手機。複製備份代碼可以搬去另一部手機，或者由 Safari 搬入主畫面 app。"))}</p>
-      <div class="row2"><button class="secondary" data-act="backup">⇪ ${esc(L_("Copy backup code", "複製備份代碼"))}</button><button class="secondary" data-act="restore">⤓ ${esc(L_("Restore", "還原"))}</button></div></div>
-    <div class="section"><h3>🩺 ${esc(L_("Diagnostics", "診斷"))}</h3>${S.errors.length ? S.errors.map(e => `<p class="err">${new Date(e.at).toLocaleString(S.lang === "en" ? "en-HK" : "zh-HK")} · ${esc(e.url)}<br>${esc(e.msg)}</p>`).join("") + `<button class="secondary" data-act="clearErrors" style="margin-top:8px">${esc(L_("Clear log", "清除記錄"))}</button>` : `<p class="note">${esc(L_("No feed errors recorded. The last ten failures appear here so you can tell what went wrong.", "未有資料錯誤記錄。最近十次失敗會顯示喺呢度，方便你了解出咗咩問題。"))}</p>`}</div>
-    <div class="section"><h3>${esc(L_("My issue reports", "我嘅問題報告"))}</h3>${S.reports.length ? S.reports.map((r, i) => `<p class="note"><b>${esc(reportKindLabel(r.kind))}</b> · ${esc(reportAbout(r))} · ${new Date(r.at).toLocaleString()}<br>${esc(r.details)}${r.sentAt ? ` · ✓ ${esc(L_("sent", "已傳送"))}` : ` · <button data-sendreport="${i}" style="color:var(--accent);font-weight:600;min-height:32px">${esc(L_("Send to developer", "傳送給開發者"))}</button>`}</p>`).join("") : `<p class="note">${esc(L_("None yet. Tell the assistant (💬) what is wrong; reports are saved here and can be sent to the developer as a GitHub issue.", "未有。話俾小助手（💬）知有咩錯；報告會存喺呢度，並可以透過 GitHub issue 傳送給開發者。"))}</p>`}
-      ${S.reports.length ? `<button class="secondary" data-act="shareReports">⇪ ${esc(L_("Share reports", "分享報告"))}</button>` : ""}</div>
+    <div class="section"><h3>${icon("download", 18)} ${esc(L_("Backup & restore", "備份與還原"))}</h3><p class="note">${esc(L_("Favourites, vehicles and places live on this phone only. Copy a backup code to move them to another phone, or from Safari into the Home Screen app.", "常用、車輛同地點只存喺呢部手機。複製備份代碼可以搬去另一部手機，或者由 Safari 搬入主畫面 app。"))}</p>
+      <div class="row2"><button class="secondary" data-act="backup">${icon("copy", 18)} ${esc(L_("Copy backup code", "複製備份代碼"))}</button><button class="secondary" data-act="restore">${icon("download", 18)} ${esc(L_("Restore", "還原"))}</button></div></div>
+    <div class="section"><h3>${icon("activity", 18)} ${esc(L_("Diagnostics", "診斷"))}</h3>${S.errors.length ? S.errors.map(e => `<p class="err">${new Date(e.at).toLocaleString(S.lang === "en" ? "en-HK" : "zh-HK")} · ${esc(e.url)}<br>${esc(e.msg)}</p>`).join("") + `<button class="secondary" data-act="clearErrors" style="margin-top:8px">${esc(L_("Clear log", "清除記錄"))}</button>` : `<p class="note">${esc(L_("No feed errors recorded. The last ten failures appear here so you can tell what went wrong.", "未有資料錯誤記錄。最近十次失敗會顯示喺呢度，方便你了解出咗咩問題。"))}</p>`}</div>
+    <div class="section"><h3>${esc(L_("My issue reports", "我嘅問題報告"))}</h3>${S.reports.length ? S.reports.map((r, i) => `<p class="note"><b>${esc(reportKindLabel(r.kind))}</b> · ${esc(reportAbout(r))} · ${new Date(r.at).toLocaleString()}<br>${esc(r.details)}${r.sentAt ? ` · ${icon("check", 15)} ${esc(L_("sent", "已傳送"))}` : ` · <button data-sendreport="${i}" style="color:var(--accent);font-weight:600;min-height:32px">${esc(L_("Send to developer", "傳送給開發者"))}</button>`}</p>`).join("") : `<p class="note">${esc(L_("None yet. Tell the assistant (💬) what is wrong; reports are saved here and can be sent to the developer as a GitHub issue.", "未有。話俾小助手（💬）知有咩錯；報告會存喺呢度，並可以透過 GitHub issue 傳送給開發者。")).replace("💬", icon("chat", 15))}</p>`}
+      ${S.reports.length ? `<button class="secondary" data-act="shareReports">${icon("share", 18)} ${esc(L_("Share reports", "分享報告"))}</button>` : ""}</div>
     <div class="section"><h3>${esc(L_("Licence", "使用條款"))}</h3><p class="note">${esc(L_("Free for personal, non-commercial use. Selling this app, running it as a service or using it to promote a business is not permitted without written permission. Provided as is; always check the signs at the car park.", "只限個人非商業用途。未經書面許可，不得出售本 app、作為服務營運或用於推廣業務。按現狀提供；請以停車場現場標示為準。"))} <a href="https://github.com/agsm26/hk-parking/blob/main/LICENSE.md" target="_blank" rel="noopener">LICENSE.md</a></p></div>
     <div class="section"><button class="secondary" data-act="clearCache">${esc(L_("Clear cached feed data", "清除快取資料"))}</button></div>
     <p class="note" style="text-align:center">搵車位 · Car Park HK · ${esc(L_("OpenStreetMap directory, Sep 2026", "OpenStreetMap 名錄，2026 年 9 月"))}</p>`;
@@ -2132,13 +2273,19 @@ function renderMore() {
 }
 
 // ------------------------------------------------------------- shell -----
-const TABS = [["find", "Ⓟ", ["Find Parking", "搵車位"]], ["map", "🗺", ["Map", "地圖"]], ["saved", "★", ["Saved", "已儲存"]], ["vehicle", "🚗", ["車輛", "車輛"]], ["more", "⋯", ["More", "更多"]]];
+const TABS = [
+  ["find", "parking", ["Find", "搵車位"]], ["map", "map", ["Map", "地圖"]],
+  ["saved", "saved", ["Saved", "已儲存"]], ["vehicle", "vehicle", ["Vehicle", "車輛"]],
+  ["more", "more", ["More", "更多"]],
+];
 function renderTabs() {
-  $("tabs").innerHTML = TABS.map(([id, ic, [en, tc]]) => `<button data-tab="${id}" aria-current="${S.tab === id ? "page" : "false"}"><span class="ic" aria-hidden="true">${ic}</span>${esc(id === "vehicle" ? L_("Vehicle", "車輛") : L_(en, tc))}</button>`).join("");
+  $("tabs").setAttribute("aria-label", L_("Sections", "主要功能"));
+  $("tabs").innerHTML = TABS.map(([id, ic, [en, tc]]) => `<button data-tab="${id}" aria-current="${S.tab === id ? "page" : "false"}">${icon(ic, 23)}${esc(L_(en, tc))}</button>`).join("");
 }
+
 // The body carries the screen as data-screen, never data-tab: the click handler
 // looks for [data-tab] on every ancestor of what was tapped, and would find the body.
-function setTab(id) { S.tab = id; document.body.dataset.screen = id; for (const p of document.querySelectorAll(".panel")) p.classList.toggle("on", p.id === "panel-" + id); history.replaceState(null, "", "#" + id); render(); if (id === "map") setTimeout(() => { map && map.invalidateSize(); paintMarkers(); }, 60); }
+function setTab(id) { if (S.tab !== id) window.scrollTo(0, 0); S.tab = id; document.body.dataset.screen = id; for (const p of document.querySelectorAll(".panel")) p.classList.toggle("on", p.id === "panel-" + id); history.replaceState(null, "", "#" + id); render(); if (id === "map") setTimeout(() => { map && map.invalidateSize(); paintMarkers(); }, 60); }
 function render() {
   renderTabs();
   if (S.tab === "find") renderFind(); else if (S.tab === "map") renderMap(); else if (S.tab === "saved") renderSaved(); else if (S.tab === "vehicle") renderVehicle(); else renderMore();
@@ -2149,17 +2296,19 @@ function render() {
 document.addEventListener("click", async (e) => {
   const b = (sel) => e.target.closest(sel);
   let x;
-  if ((x = b("[data-tab]"))) { e.preventDefault(); setTab(x.dataset.tab); if (S.tab === "more") window.scrollTo(0, 0); return; }
+  if ((x = b("[data-tab]"))) { e.preventDefault(); setTab(x.dataset.tab); return; }
   if (b("#health-refresh")) { loadHealth(true); refresh(true); return; }
   if ((x = b("[data-chartday]"))) { chartDay = +x.dataset.chartday; chartHour = null; $("daychart").innerHTML = dayChartHTML(sheetFor); $("daychart").querySelector(`[data-chartday="${chartDay}"]`)?.focus(); showDayChart(sheetFor); return; }
   if ((x = b("[data-chart-hour]"))) { chartHour = +x.dataset.chartHour; $("daychart").innerHTML = dayChartHTML(sheetFor); $("daychart").querySelector(`[data-chart-hour="${chartHour}"]`)?.focus(); return; }
-  if ((x = b("[data-band]"))) { S.filter = C.applyBand(S.filter, x.dataset.band); save("filter"); rerank(); render(); return; }
-  if ((x = b("[data-chip]"))) { const on = !C.chipIsOn(x.dataset.chip, S.filter, S.sort); const r = C.applyChip(x.dataset.chip, S.filter, S.sort, on); S.filter = r.f; S.sort = r.sort; save("filter"); save("sort"); rerank(); render(); return; }
-  if ((x = b("[data-sort]"))) { S.sort = x.dataset.sort; save("sort"); rerank(); render(); return; }
-  if ((x = b("[data-stay]"))) { S.stay = +x.dataset.stay; save("stay"); rerank(); render(); return; }
-  if ((x = b("[data-sort-menu]"))) { const i = C.SORTS.indexOf(S.sort); S.sort = C.SORTS[(i + 1) % C.SORTS.length]; save("sort"); rerank(); render(); toast(T_(C.SORT_LABEL[S.sort])); return; }
+  if ((x = b("[data-refine]"))) { showRefinement(x.dataset.refine); return; }
+  if (b("#feed-summary")) {
+    feedExpanded = !feedExpanded;
+    $("feed-summary").setAttribute("aria-expanded", feedExpanded);
+    $("feed-times").hidden = !feedExpanded;
+    return;
+  }
   if ((x = b("[data-unhide]"))) { const d = C.DEFAULT_FILTER(); S.filter = { ...S.filter, ...Object.fromEntries(x.dataset.unhide.split(",").filter(k => k in d).map(k => [k, d[k]])) }; save("filter"); rerank(); render(); return; }
-  if ((x = b("#use-loc"))) { e.stopPropagation(); S.origin = { type: "current" }; save("origin"); dropDistrictFilter(); startGeo(); rerank(); render(); return; }
+  if ((x = b("#use-loc"))) { e.stopPropagation(); S.origin = { type: "current" }; save("origin"); dropDistrictFilter(); S.onboarded = true; save("onboarded"); startGeo(); rerank(); render(); return; }
   if ((x = b("#open-search, #map-search"))) { openSearch("dest"); return; }
   if ((x = b("#open-stations"))) { openSearch("station"); return; }
   if ((x = b("#find-now"))) { S.onboarded = true; save("onboarded"); if (S.origin.type === "current" && S.geo.status !== "ok" && !S.fixed) startGeo(); refresh(true).then(() => { const r0 = recommended(); if (r0) openDetail(r0.id); }); return; }
@@ -2223,6 +2372,7 @@ document.addEventListener("click", async (e) => {
   if ((x = b("#map-locate"))) { const o = originPoint(); if (o && map) mapCentreOn(o, 16); else startGeo(); return; }
 });
 document.addEventListener("keydown", e => {
+  if (refine.open) return;
   if (e.key === "Escape") { if (!$("dlg").hidden) closeDialog(null); else if (chat.open) closeChat(); else if ($("search").classList.contains("on")) closeSearch(); else if (!$("sheet").hidden) closeSheet(); return; }
   if (e.key === "Tab") { if (!$("dlg").hidden) trapTab($("dlg"), e); else if (chat.open) trapTab($("chat"), e); else if (!$("sheet").hidden) trapTab($("sheet"), e); }
 });
@@ -2236,10 +2386,6 @@ window.addEventListener("hashchange", () => {
     if (sheetFor !== id || $("sheet").hidden) openDetail(id);
   } else if (TABS.some(t => t[0] === h) && h !== S.tab) setTab(h);
 });
-// Backup for the CSS rule on html/body: Safari's own pinch gesture events.
-// Stop them everywhere except on the map, which zooms itself.
-for (const ev of ["gesturestart", "gesturechange"]) document.addEventListener(ev, (e) => { if (!e.target?.closest?.(".leaflet-container")) e.preventDefault(); }, { passive: false });
-
 // -------------------------------------------------------------- boot -----
 (async function init() {
   document.documentElement.lang = S.lang === "en" ? "en-HK" : "zh-HK";

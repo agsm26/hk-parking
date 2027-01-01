@@ -8,13 +8,13 @@
 //
 // Bump VERSION whenever any shell file changes; our old cache is dropped on
 // activate and the page is told an update is ready.
-const VERSION = "2026-12-29b";
+const VERSION = "2027-01-01a";
 // Every cache this app has made starts with this, back to the first version
 // (5 Sep 2026). Keep it when renaming anything, or old caches are never cleaned.
 const CACHE_PREFIX = "carpark-shell-";
 const SHELL = `${CACHE_PREFIX}${VERSION}`;
 const SHELL_FILES = [
-  "./", "./index.html", "./app.js", "./core.js", "./trip.js", "./offers.js", "./forecast.js", "./stations.js", "./manifest.json",
+  "./", "./index.html", "./mobile.css", "./icons.js", "./icons/harbour.svg", "./app.js", "./core.js", "./trip.js", "./offers.js", "./forecast.js", "./stations.js", "./manifest.json",
   "./vendor/leaflet.js", "./vendor/leaflet.css",
   "./vendor/images/marker-icon.png", "./vendor/images/marker-icon-2x.png", "./vendor/images/marker-shadow.png",
   "./vendor/images/layers.png", "./vendor/images/layers-2x.png",

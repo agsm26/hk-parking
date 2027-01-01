@@ -63,7 +63,7 @@ class PlannerTest(ParkingBrowserCase):
         expect(self.primary).to_have_attribute("data-cp", "27")
         expect(card).to_have_attribute("data-cp", "30")
         expect(self.page.locator("#parking-recommendation")).to_be_focused()
-        self.page.locator('[data-band="b250"]').click()
+        self.refine_find("distance", '[data-band="b250"]')
         expect(self.primary).to_have_attribute("data-cp", "27")
         expect(self.backup).to_be_hidden()
         self.page.locator(PARK).click()
@@ -117,13 +117,13 @@ class PlannerTest(ParkingBrowserCase):
         self.meter_info = ("ParkingSpaceId,Street,Latitude,Longitude,VehicleType,LPP,TimeUnit,PaymentUnit\n"
                            "10006A,TEST ROAD,22.325,114.21675,A,60,15,4\n")
         self.open_find()
-        self.page.locator('[data-sort="lowestCost"]').click()
+        self.refine_find("sort", '[data-sort="lowestCost"]')
         expect(self.page.locator(METER)).to_contain_text("max 1 h here")
         expect(self.page.locator('#panel-find .card[data-cp="31"]')).to_contain_text("Closed")
         expect(self.primary).to_have_attribute("data-cp", "12")
         expect(self.backup).to_be_hidden()
         expect(self.page.get_by_text("No confirmed backup matches your filters.")).to_be_visible()
-        self.page.locator('[data-stay="60"]').click()
+        self.refine_find("sort", '[data-stay="60"]')
         expect(self.backup).to_be_visible()
 
     def test_verified_entrance_uses_documented_pin_over_nearer_mapped_pin(self):

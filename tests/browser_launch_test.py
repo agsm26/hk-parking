@@ -66,6 +66,14 @@ class LaunchTest(ParkingBrowserCase):
         self.page.reload()
         expect(self.page.locator(PARK + " .badge b")).to_contain_text("138")
         expect(self.car_status).to_contain_text("Cached")
+        expect(self.page.locator("#open-search svg")).to_be_visible()
+        expect(self.page.locator(".harbour .destination")).to_have_css("border-radius", "18px")
+        self.assertTrue(self.page.evaluate("""async () => {
+            const image = new Image();
+            image.src = "./icons/harbour.svg";
+            await image.decode();
+            return image.naturalWidth > 0;
+        }"""))
 
     def test_missing_module_offers_a_way_back(self):
         self.server.outage.add("/core.js")

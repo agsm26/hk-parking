@@ -13,7 +13,13 @@ public feeds directly.
 
 ## V3.1 on your phone
 
-Tap **V3.1** beside **Find Parking** or open [More](https://agsm26.github.io/hk-parking/?tab=more).
+Search for a destination or tap **Find now**. The three buttons below the
+shortcuts open **Sort & filter**. Choose parking options, sort order and
+distance, then tap **Apply** to update both Find and Map. Close the sheet
+to discard changes. Tap the update time beside **Top pick** to see the
+separate car park and meter timestamps.
+
+Tap **V3.1** in the header or open [More](https://agsm26.github.io/hk-parking/?tab=more).
 **App health** shows the build, feed updates on this device, the latest
 published collector report and directory dates. Times are in Hong Kong time.
 **Refresh** checks the data without starting a job. When planning a stay, each
@@ -21,6 +27,7 @@ location shows how many comparable days are available for the arrival hour.
 
 ```
 index.html      shell + styles          app.js   screen logic (fetch, store, draw)
+mobile.css      responsive layouts      icons.js   inline SVG icons
 core.js         parking and search logic, unit-tested with `node --test tests/*.test.mjs`
 sw.js           offline shell + data    manifest.json / icons/   Home Screen install
 data/           osm_carparks.json, osm_entrances.json, curated_carparks.json
@@ -200,9 +207,9 @@ then hours after it aren't tried. In October 2026 this covered 254 text
 tariffs; 4 had no private-car price and 165 OpenStreetMap car parks say only
 "paid parking".
 
-## Assistant (💬)
+## Assistant
 
-The floating chat button or **More ▸ Ask or report** opens an assistant
+The chat icon beside the version or **More ▸ Ask or report** opens an assistant
 that answers plain questions about a car park and takes error reports. There
 is no model and no server behind it: `chatIntents` in `core.js` reads the
 message for what is asked (fees, height limit, hours, EV charging, spaces now,

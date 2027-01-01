@@ -51,7 +51,7 @@ class EVTest(ParkingBrowserCase):
         for rows in self.info.values():
             rows["12"]["facilities"] = []
         self.open_find()
-        self.page.locator('#panel-find [data-chip="evCharging"]').click()
+        self.refine_find("filters", '[data-chip="evCharging"]')
         expect(self.page.locator(PARK + ".rec")).to_be_visible()
         self.page.locator('#tabs [data-tab="vehicle"]').click()
         self.page.locator('[data-act="addVehicle"]').click()
