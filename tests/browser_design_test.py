@@ -97,6 +97,17 @@ class MobileDesignTest(ParkingBrowserCase):
         summary.click()
         expect(self.car_status).to_be_hidden()
 
+    def test_top_pick_directions_clear_the_tabs_with_browser_controls(self):
+        # A 390px iPhone with browser toolbars leaves 664px for the page.
+        self.page.set_viewport_size({"width": 390, "height": 664})
+        self.reading.pop("vacancyEV", None)
+        self.open_find()
+        card = self.page.locator(PARK)
+        expect(card.locator("[data-ev-tag]")).to_contain_text("EV vacancy unknown")
+        directions = self.page.locator('[data-planner-action="primary"]').bounding_box()
+        dock = self.page.locator("#tabs").bounding_box()
+        self.assertLess(directions["y"] + directions["height"], dock["y"])
+
     def test_saved_name_and_actions_fit_on_small_phones(self):
         self.page.set_viewport_size({"width": 320, "height": 568})
         self.open_find()

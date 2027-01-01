@@ -190,6 +190,12 @@ nav.tabs button[aria-current=page] .glyph{stroke-width:2.2}
   .shortcuts button{gap:3px}
   .shortcuts button span{width:40px;height:40px;border-radius:14px}
   .result-heading{margin:0}
+  .top-pick{padding-inline:12px}
+  .card.rec{padding-top:13px;margin-bottom:0}
+  .card.rec .tags{margin-top:9px;gap:4px}
+  .card.rec .tag{gap:2px;padding:4px 5px;letter-spacing:-.15px}
+  .top-pick .row2{margin-top:10px}
+  .top-pick .row2 button{padding-block:8px}
   nav.tabs button{min-height:48px}
 }
 @media (prefers-reduced-motion:reduce){
